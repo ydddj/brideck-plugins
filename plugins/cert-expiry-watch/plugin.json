@@ -1,0 +1,80 @@
+{
+  "id": "cert-expiry-watch",
+  "name": "HTTPS/TLS 证书到期监控",
+  "version": "1.0.0",
+  "api_version": 1,
+  "description": "定期巡检 HTTPS/TLS 证书链完整性与到期天数，支持分级预警、冷却去重与只读监控摘要上报",
+  "runtime": "http",
+  "endpoint_url": "http://127.0.0.1:19180",
+  "capabilities": [
+    "schedule",
+    "readonly"
+  ],
+  "requested_scopes": [
+    "kv:read",
+    "kv:write",
+    "notify:send",
+    "monitors:report"
+  ],
+  "default_enabled": false,
+  "config_schema": [
+    {
+      "key": "targets",
+      "label": "监控目标列表",
+      "type": "string",
+      "required": true,
+      "placeholder": "example.com, api.example.com:8443",
+      "help": "以逗号或换行分隔，支持 example.com、example.com:8443 或 https://example.com，禁止携带用户名密码"
+    },
+    {
+      "key": "warn_days",
+      "label": "预警阈值（天）",
+      "type": "number",
+      "default": 14,
+      "min": 1,
+      "max": 180,
+      "help": "证书剩余有效天数小于等于此值时触发预警（warn）"
+    },
+    {
+      "key": "critical_days",
+      "label": "高危阈值（天）",
+      "type": "number",
+      "default": 7,
+      "min": 1,
+      "max": 90,
+      "help": "证书剩余有效天数小于等于此值时触发高危告警（critical），须小于等于预警阈值"
+    },
+    {
+      "key": "timeout_seconds",
+      "label": "单目标探测超时（秒）",
+      "type": "number",
+      "default": 8,
+      "min": 1,
+      "max": 15,
+      "help": "建立 TCP/TLS 连接并校验证书链的单目标超时上限"
+    },
+    {
+      "key": "cooldown_minutes",
+      "label": "告警冷却时间（分钟）",
+      "type": "number",
+      "default": 360,
+      "min": 0,
+      "max": 10080,
+      "help": "同一目标同级别告警在冷却期内不重复推送；填 0 表示每次巡检均推送"
+    },
+    {
+      "key": "notify_on_alert",
+      "label": "异常与恢复时推送通知",
+      "type": "bool",
+      "default": true,
+      "help": "发现预警/高危/过期/异常或目标恢复正常时，通过 BriDeck 门铃通道发送通知"
+    },
+    {
+      "key": "allow_private_targets",
+      "label": "允许探测私网/回环地址",
+      "type": "bool",
+      "default": false,
+      "help": "默认拦截 RFC1918 私网与回环地址以防 SSRF；启用后可监测内网反代证书，但仍始终硬拦截云元数据与 link-local 地址"
+    }
+  ]
+}

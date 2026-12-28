@@ -1,0 +1,30 @@
+# Build artifacts & release outputs
+dist/
+bin/
+*.exe
+*.out
+*.test
+coverage.out
+coverage.html
+SHA256SUMS
+SHA256SUMS.*
+
+# Local environment & secrets (never commit)
+.env
+.env.*
+*.secret
+*.token
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+
+# Temporary & OS/editor files
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
