@@ -31,9 +31,11 @@ for path in paths:
     assert data["runtime"] in ("http", "command"), f"invalid runtime in {path}"
     assert "docker:prune_safe" not in data.get("requested_scopes", []), f"forbidden scope in {path}"
     if data["runtime"] == "http":
-        assert data.get("endpoint_url"), f"missing endpoint_url in {path}"
+        assert data.get("endpoint_url", "").endswith("/run"), f"invalid endpoint_url in {path}"
     if data["runtime"] == "command":
         assert data.get("entrypoint"), f"missing entrypoint in {path}"
+    schema_by_key = {f["key"]: f for f in data["config_schema"]}
+    assert schema_by_key.get("plugin_token", {}).get("type") == "secret", f"missing secret plugin_token in {path}"
     for field in data["config_schema"]:
         assert field["type"] in valid_types, f"invalid field type {field} in {path}"
     print(f"OK: {path} (id={data['id']}, runtime={data['runtime']}, fields={len(data['config_schema'])})")

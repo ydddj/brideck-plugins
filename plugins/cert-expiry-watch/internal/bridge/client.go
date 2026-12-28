@@ -9,22 +9,31 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/brideck/brideck-plugins/plugins/cert-expiry-watch/internal/redact"
 )
 
 const (
-	MaxResponseBytes = 2 << 20 // 2 MiB
-	DefaultTimeout   = 10 * time.Second
+	MaxResponseBytes   = 2 << 20 // 2 MiB
+	DefaultTimeout     = 10 * time.Second
+	MaxNotifyTitleLen  = 200
+	MaxNotifySummary   = 2000
+	MaxNotifyEventType = 64
 )
 
-// NotifyMessage is the payload for POST /api/plugin/notify.
+var validKVKeyRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// NotifyMessage is the Core-aligned payload for POST /api/plugin/notify.
 type NotifyMessage struct {
-	Title string `json:"title"`
-	Body  string `json:"body"`
-	Level string `json:"level"` // info | warn | critical
+	Title     string            `json:"title"`
+	Summary   string            `json:"summary"`
+	Severity  string            `json:"severity"` // info | warn | error
+	EventType string            `json:"event_type,omitempty"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
 }
 
 // MonitorReport is the sanitized summary payload for POST /api/plugin/monitors/report.
@@ -49,6 +58,14 @@ type HTTPClient struct {
 	baseURL string
 	token   string
 	client  *http.Client
+}
+
+// ValidateKVKey enforces BriDeck Core's KV key contract: ^[A-Za-z0-9._:-]{1,128}$ without "..".
+func ValidateKVKey(key string) error {
+	if !validKVKeyRe.MatchString(key) || strings.Contains(key, "..") {
+		return fmt.Errorf("invalid KV key %q", key)
+	}
+	return nil
 }
 
 // NewHTTPClient creates a callback client. Returns nil if baseURL or token is empty.
@@ -78,6 +95,9 @@ func NewHTTPClient(baseURL, token string) (*HTTPClient, error) {
 }
 
 func (c *HTTPClient) GetKV(ctx context.Context, key string) (string, bool, error) {
+	if err := ValidateKVKey(key); err != nil {
+		return "", false, err
+	}
 	endpoint := c.baseURL + "/kv/" + url.PathEscape(key)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -114,11 +134,29 @@ func (c *HTTPClient) GetKV(ctx context.Context, key string) (string, bool, error
 }
 
 func (c *HTTPClient) PutKV(ctx context.Context, key, value string) error {
+	if err := ValidateKVKey(key); err != nil {
+		return err
+	}
 	endpoint := c.baseURL + "/kv/" + url.PathEscape(key)
 	return c.doJSON(ctx, http.MethodPut, endpoint, map[string]string{"value": value})
 }
 
 func (c *HTTPClient) SendNotify(ctx context.Context, msg NotifyMessage) error {
+	msg.Title = truncateUTF8Bytes(strings.TrimSpace(msg.Title), MaxNotifyTitleLen)
+	msg.Summary = truncateUTF8Bytes(strings.TrimSpace(msg.Summary), MaxNotifySummary)
+	msg.EventType = truncateUTF8Bytes(strings.TrimSpace(msg.EventType), MaxNotifyEventType)
+	if msg.Title == "" {
+		return errors.New("notify title is required")
+	}
+	if msg.Summary == "" {
+		return errors.New("notify summary is required")
+	}
+	switch msg.Severity {
+	case "info", "warn", "error":
+	default:
+		return fmt.Errorf("invalid notify severity %q", msg.Severity)
+	}
+
 	endpoint := c.baseURL + "/notify"
 	return c.doJSON(ctx, http.MethodPost, endpoint, msg)
 }
@@ -146,9 +184,26 @@ func (c *HTTPClient) doJSON(ctx context.Context, method, endpoint string, bodyOb
 	}
 	defer resp.Body.Close()
 
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	if err != nil {
+		return errors.New(redact.Sanitize(err.Error(), c.token))
+	}
+	if len(body) > MaxResponseBytes {
+		return errors.New("callback response exceeded 2 MiB limit")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("callback %s failed with HTTP %d", method, resp.StatusCode)
 	}
 	return nil
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	b := []byte(s[:maxBytes])
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b)
 }

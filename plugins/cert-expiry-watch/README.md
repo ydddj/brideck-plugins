@@ -20,6 +20,7 @@ BriDeck（舰桥）首个官方 Tier 2 外部隔离插件：**HTTPS/TLS 证书�
 | `cooldown_minutes` | `number` | `360` | `0..10080` | 同目标同级告警冷却时间（分钟），`0` 表示不冷却 |
 | `notify_on_alert` | `bool` | `true` | — | 异常告警与恢复时是否经 `/api/plugin/notify` 推送通知 |
 | `allow_private_targets` | `bool` | `false` | — | 是否允许探测 RFC1918/回环地址（link-local / 云元数据始终硬拦截） |
+| `plugin_token` | `secret` | `""` | 可选 | Core 双模式令牌交接字段：`http` 模式注入 `X-BriDeck-Plugin-Token` 请求头，`command` 模式注入 `BRIDECK_PLUGIN_TOKEN` 环境变量；绝不写入日志或返回详情 |
 
 ---
 
@@ -46,7 +47,7 @@ export BRIDECK_PLUGIN_TOKEN="<BriDeck Core 颁发的 Scoped Token>"
 ```
 
 - 健康检查：`GET http://127.0.0.1:19180/healthz`
-- 触发巡检：`POST http://127.0.0.1:19180/run`（携带请求头 `X-BriDeck-Plugin-Token`）
+- 触发巡检：`POST http://127.0.0.1:19180/run`（`plugin.json` 中 `endpoint_url` 须配置为完整 `POST` 端点 URL `http://127.0.0.1:19180/run`，Core 从 `plugin_token` 读取令牌并注入 `X-BriDeck-Plugin-Token` 请求头）
 
 将 `plugin.json` 放置于 `{DATA_DIR}/plugins/cert-expiry-watch/plugin.json` 并在 BriDeck 管理页 `#plugins` 启用。
 

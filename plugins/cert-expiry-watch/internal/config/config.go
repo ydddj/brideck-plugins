@@ -127,6 +127,13 @@ func ParseAndValidate(raw map[string]any) (Config, error) {
 		cfg.AllowPrivateTargets = b
 	}
 
+	// Accept Core-managed secret handoff field plugin_token without storing or logging its value.
+	if v, exists := raw["plugin_token"]; exists && v != nil {
+		if _, ok := v.(string); !ok {
+			return cfg, errors.New("plugin_token must be a string")
+		}
+	}
+
 	return cfg, nil
 }
 

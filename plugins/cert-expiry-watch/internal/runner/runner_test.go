@@ -51,6 +51,10 @@ func newMockCoreServer(t *testing.T, token string) (*mockCoreServer, *httptest.S
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/api/plugin/kv/"):
 			key := strings.TrimPrefix(r.URL.Path, "/api/plugin/kv/")
+			if err := bridge.ValidateKVKey(key); err != nil {
+				http.Error(w, "invalid kv key", http.StatusBadRequest)
+				return
+			}
 			if r.Method == http.MethodGet {
 				val, ok := m.kv[key]
 				if !ok {
@@ -76,6 +80,18 @@ func newMockCoreServer(t *testing.T, token string) (*mockCoreServer, *httptest.S
 			var msg bridge.NotifyMessage
 			if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
 				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if strings.TrimSpace(msg.Title) == "" || len(msg.Title) > bridge.MaxNotifyTitleLen {
+				http.Error(w, "invalid title", http.StatusBadRequest)
+				return
+			}
+			if strings.TrimSpace(msg.Summary) == "" || len(msg.Summary) > bridge.MaxNotifySummary {
+				http.Error(w, "invalid summary", http.StatusBadRequest)
+				return
+			}
+			if msg.Severity != "info" && msg.Severity != "warn" && msg.Severity != "error" {
+				http.Error(w, "invalid severity", http.StatusBadRequest)
 				return
 			}
 			m.notifies = append(m.notifies, msg)
@@ -150,7 +166,11 @@ func startLocalTLS(t *testing.T, now time.Time, validFor time.Duration) (string,
 	done := make(chan struct{})
 	t.Cleanup(func() {
 		_ = ln.Close()
-		<-done
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Errorf("runner local tls listener did not stop within timeout")
+		}
 	})
 	go func() {
 		defer close(done)
@@ -211,8 +231,8 @@ func TestRunnerCooldownRecoveryAndDryRun(t *testing.T) {
 	if res1.Status != "ok" {
 		t.Fatalf("run1 failed: %+v", res1)
 	}
-	if len(core.notifies) != 1 || core.notifies[0].Level != "warn" {
-		t.Fatalf("expected 1 warn notify, got %+v", core.notifies)
+	if len(core.notifies) != 1 || core.notifies[0].Severity != "warn" || core.notifies[0].Summary == "" {
+		t.Fatalf("expected 1 warn notify with summary, got %+v", core.notifies)
 	}
 	if len(core.reports) != 1 || core.reports[0].OverallHealth != "warn" {
 		t.Fatalf("expected 1 warn monitor report, got %+v", core.reports)
@@ -242,7 +262,7 @@ func TestRunnerCooldownRecoveryAndDryRun(t *testing.T) {
 	if res3.Status != "ok" {
 		t.Fatalf("run3 failed: %+v", res3)
 	}
-	if len(core.notifies) != 2 || core.notifies[1].Level != "info" {
+	if len(core.notifies) != 2 || core.notifies[1].Severity != "info" || core.notifies[1].Summary == "" {
 		t.Fatalf("expected 1 recovery notify (total 2), got %+v", core.notifies)
 	}
 
@@ -284,5 +304,37 @@ func TestRunnerCallbackFailureGracefulDegradation(t *testing.T) {
 	raw, _ := json.Marshal(res)
 	if strings.Contains(string(raw), token) {
 		t.Fatalf("token leaked in RunResult JSON!")
+	}
+}
+
+func TestRunnerMissingPluginTokenReportsSkippedReasonAndRedactsConfigToken(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	okAddr, pool := startLocalTLS(t, now, 60*24*time.Hour)
+	configToken := "cfg-secret-token-should-never-leak"
+
+	r := &Runner{
+		Checker:     &checker.Checker{RootCAs: pool, Now: func() time.Time { return now }},
+		Now:         func() time.Time { return now },
+		DefaultAPI:  "http://127.0.0.1:8080/api/plugin",
+		DefaultAuth: "", // Missing BRIDECK_PLUGIN_TOKEN
+	}
+	res := r.Execute(context.Background(), RunRequest{
+		Trigger: "manual",
+		DryRun:  false,
+		Config: map[string]any{
+			"targets":               okAddr,
+			"allow_private_targets": true,
+			"plugin_token":          configToken,
+		},
+	})
+	if res.Status != "ok" {
+		t.Fatalf("expected status=ok, got %+v", res)
+	}
+	if reason, _ := res.Detail["callback_skipped_reason"].(string); reason != "missing_plugin_token" {
+		t.Fatalf("expected callback_skipped_reason=missing_plugin_token, got %+v", res.Detail)
+	}
+	raw, _ := json.Marshal(res)
+	if strings.Contains(string(raw), configToken) {
+		t.Fatalf("plugin_token leaked in RunResult JSON!")
 	}
 }

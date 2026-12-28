@@ -75,6 +75,15 @@
       "type": "bool",
       "default": false,
       "help": "默认拦截 RFC1918 私网与回环地址以防 SSRF；启用后可监测内网反代证书，但仍始终硬拦截云元数据与 link-local 地址"
+    },
+    {
+      "key": "plugin_token",
+      "label": "插件鉴权与回调令牌",
+      "type": "secret",
+      "default": "",
+      "required": false,
+      "placeholder": "留空表示未配置或保持原密文不变",
+      "help": "由 BriDeck Core 读取并按运行模式交接：http 模式注入 X-BriDeck-Plugin-Token 请求头，command 模式注入 BRIDECK_PLUGIN_TOKEN 环境变量"
     }
   ]
 }

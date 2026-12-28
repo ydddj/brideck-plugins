@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brideck/brideck-plugins/plugins/cert-expiry-watch/internal/runner"
 )
@@ -18,9 +19,10 @@ func TestServerHealthzAndRunAuthAndLimits(t *testing.T) {
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
+	client := &http.Client{Timeout: 5 * time.Second}
 
 	// 1. GET /healthz
-	resp, err := http.Get(ts.URL + "/healthz")
+	resp, err := client.Get(ts.URL + "/healthz")
 	if err != nil {
 		t.Fatalf("GET /healthz: %v", err)
 	}
@@ -37,7 +39,7 @@ func TestServerHealthzAndRunAuthAndLimits(t *testing.T) {
 	}
 
 	// 2. POST /run without token -> 401
-	respNoAuth, err := http.Post(ts.URL+"/run", "application/json", strings.NewReader(`{}`))
+	respNoAuth, err := client.Post(ts.URL+"/run", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatalf("POST /run no auth: %v", err)
 	}
@@ -49,7 +51,7 @@ func TestServerHealthzAndRunAuthAndLimits(t *testing.T) {
 	// 3. POST /run with wrong token -> 401
 	reqBad, _ := http.NewRequest(http.MethodPost, ts.URL+"/run", strings.NewReader(`{}`))
 	reqBad.Header.Set(HeaderToken, "wrong-token")
-	respBad, err := http.DefaultClient.Do(reqBad)
+	respBad, err := client.Do(reqBad)
 	if err != nil {
 		t.Fatalf("POST /run bad token: %v", err)
 	}
@@ -63,7 +65,7 @@ func TestServerHealthzAndRunAuthAndLimits(t *testing.T) {
 	reqOK, _ := http.NewRequest(http.MethodPost, ts.URL+"/run", strings.NewReader(payload))
 	reqOK.Header.Set(HeaderToken, "sidecar-shared-secret-token")
 	reqOK.Header.Set(HeaderRequest, "trace-123")
-	respOK, err := http.DefaultClient.Do(reqOK)
+	respOK, err := client.Do(reqOK)
 	if err != nil {
 		t.Fatalf("POST /run ok: %v", err)
 	}
@@ -83,7 +85,7 @@ func TestServerHealthzAndRunAuthAndLimits(t *testing.T) {
 	huge := bytes.Repeat([]byte("a"), MaxBodyBytes+10)
 	reqHuge, _ := http.NewRequest(http.MethodPost, ts.URL+"/run", bytes.NewReader(huge))
 	reqHuge.Header.Set(HeaderToken, "sidecar-shared-secret-token")
-	respHuge, err := http.DefaultClient.Do(reqHuge)
+	respHuge, err := client.Do(reqHuge)
 	if err != nil {
 		t.Fatalf("POST /run huge: %v", err)
 	}

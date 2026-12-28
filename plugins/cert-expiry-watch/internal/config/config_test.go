@@ -13,6 +13,7 @@ func TestParseAndValidateValid(t *testing.T) {
 		"cooldown_minutes":      float64(120),
 		"notify_on_alert":       false,
 		"allow_private_targets": true,
+		"plugin_token":          "secret-handoff-token",
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -88,6 +89,13 @@ func TestParseAndValidateRejections(t *testing.T) {
 			raw: map[string]any{
 				"targets":   "example.com",
 				"warn_days": float64(365),
+			},
+		},
+		{
+			name: "non-string plugin_token rejected",
+			raw: map[string]any{
+				"targets":      "example.com",
+				"plugin_token": float64(12345),
 			},
 		},
 	}

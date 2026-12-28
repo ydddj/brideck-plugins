@@ -8,9 +8,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,7 +87,11 @@ func (p *testPKI) startTLSServer(t *testing.T, notBefore, notAfter time.Time, dn
 	done := make(chan struct{})
 	t.Cleanup(func() {
 		_ = ln.Close()
-		<-done
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Errorf("tls test listener did not stop within timeout")
+		}
 	})
 	go func() {
 		defer close(done)
@@ -281,7 +287,11 @@ func TestCheckTargetTimeoutAndMetadataBlock(t *testing.T) {
 		done := make(chan struct{})
 		t.Cleanup(func() {
 			_ = ln.Close()
-			<-done
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Errorf("silent TCP listener did not stop within timeout")
+			}
 		})
 		go func() {
 			defer close(done)
@@ -309,6 +319,41 @@ func TestCheckTargetTimeoutAndMetadataBlock(t *testing.T) {
 		})
 		if res.Status != StatusError || res.ErrorCode != "timeout" {
 			t.Fatalf("expected timeout error, got %+v", res)
+		}
+		if res.DurationMs <= 0 {
+			t.Fatalf("expected DurationMs > 0 on slow/timeout response, got %d", res.DurationMs)
+		}
+	})
+
+	t.Run("defer redacts sensitive error text in returned TargetResult", func(t *testing.T) {
+		redactingChk := &Checker{
+			Resolver: &net.Resolver{
+				PreferGo: true,
+				Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+					return nil, errors.New("resolver failed for https://alice:topsecret@dns.local with Bearer tok_secret_999")
+				},
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		res := redactingChk.CheckTarget(ctx, config.Target{
+			Raw:     "dns.example.invalid:443",
+			Host:    "dns.example.invalid",
+			Port:    "443",
+			Address: "dns.example.invalid:443",
+		}, config.Config{
+			WarnDays:       14,
+			CriticalDays:   7,
+			TimeoutSeconds: 2,
+		})
+		if res.Status != StatusError {
+			t.Fatalf("expected error status, got %+v", res)
+		}
+		if strings.Contains(res.Error, "topsecret") || strings.Contains(res.Error, "tok_secret_999") {
+			t.Fatalf("expected defer to redact sensitive info in res.Error, got: %q", res.Error)
+		}
+		if !strings.Contains(res.Error, "<redacted>") {
+			t.Fatalf("expected <redacted> in res.Error, got: %q", res.Error)
 		}
 	})
 }

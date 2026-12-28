@@ -33,7 +33,7 @@ BriDeck 宿主持有 `/var/run/docker.sock`（等同宿主机 root 权限）及�
 | `description` | `string` | 是 | 简明功能说明 |
 | `runtime` | `string` | 是 | 运行形态：`"http"` 或 `"command"` |
 | `entrypoint` | `string` | `command` 必填 | 相对插件目录的可执行文件路径（如 `"bin/cert-expiry-watch"`），禁止绝对路径与 `..` |
-| `endpoint_url` | `string` | `http` 必填 | 受控回环或内网 Sidecar 基地址（如 `"http://127.0.0.1:19180"`），严禁含 userinfo |
+| `endpoint_url` | `string` | `http` 必填 | 受控回环或内网 Sidecar 完整 `POST` 执行端点 URL（如 `"http://127.0.0.1:19180/run"`），Core 将直接向该 URL 发起 `POST` 请求；严禁含 userinfo |
 | `capabilities` | `string[]` | 是 | 声明能力集合，如 `["schedule", "readonly"]`（可选：`schedule`、`action`、`readonly`） |
 | `requested_scopes` | `string[]` | 是 | 插件申请的最小权限 scope 列表，需由管理员在 Core 显式授予 |
 | `default_enabled` | `boolean` | 否 | 首次注册时是否默认启用（推荐 `false`） |
@@ -71,8 +71,10 @@ BriDeck 宿主持有 `/var/run/docker.sock`（等同宿主机 root 权限）及�
 }
 ```
 
-### 3.2 触发执行：`POST /run`
+### 3.2 触发执行：`POST <endpoint_url>`（如 `POST /run`）
 
+- Core 直接向 `plugin.json` 中声明的完整 `endpoint_url`（例如 `http://127.0.0.1:19180/run`）发起 `POST` 请求；
+- **令牌交接约定**：Core 从 `config_schema` 中声明为 `"type": "secret"` 的 `plugin_token`（或 `auth_token` / `token`）配置字段读取令牌，在 `http` 模式下注入 `X-BriDeck-Plugin-Token` 请求头；
 - **请求头**：
   - `Content-Type: application/json`
   - `X-BriDeck-Plugin-Token: <shared-secret>`（若插件启用鉴权，必须使用常量时间比对校验，不通过返回 `401 Unauthorized`）
@@ -112,7 +114,7 @@ Core 清空所有继承环境变量（彻底剥离 `DOCKER_*`、`HOME`、宿主�
 | `PATH` | 最小安全路径（如 `/usr/local/bin:/usr/bin:/bin`） |
 | `BRIDECK_PLUGIN_ID` | 当前插件 ID |
 | `BRIDECK_PLUGIN_API` | Core 内部回调基地址（如 `http://127.0.0.1:<port>/api/plugin`） |
-| `BRIDECK_PLUGIN_TOKEN` | 当前插件专属 Scoped Token（32 字节 hex） |
+| `BRIDECK_PLUGIN_TOKEN` | 当前插件专属 Scoped Token（由 Core 从 `config_schema` 的 `secret` 字段 `plugin_token` 读取并注入） |
 | `BRIDECK_PLUGIN_DATA_DIR` | 插件专属只读/临时数据目录 |
 | `BRIDECK_PLUGIN_TRIGGER` | 触发来源：`manual` \| `schedule` \| `dry_run` |
 | `BRIDECK_PLUGIN_DRY_RUN` | 是否只读预演：`"true"` \| `"false"` |
@@ -163,9 +165,9 @@ Core 对 Token 做常量时间 SHA-256 比对并逐项校验 `granted_scopes`：
 
 | Scope | 对应回调接口 | 权限说明 |
 | :--- | :--- | :--- |
-| `kv:read` | `GET /api/plugin/kv/{key}` | 读取本插件命名空间下的 KV 值（不存在返回 `404`） |
-| `kv:write` | `PUT /api/plugin/kv/{key}` | 写入本插件命名空间下的 KV 值（单 key 上限 64 KiB，请求体 `{"value":"..."}`） |
-| `notify:send` | `POST /api/plugin/notify` | 经 BriDeck 门铃通道发送分级告警/恢复通知（`{"title":"...","body":"...","level":"info\|warn\|critical"}`） |
+| `kv:read` | `GET /api/plugin/kv/{key}` | 读取本插件命名空间下的 KV 值（不存在返回 `404`；`key` 须满足 `^[A-Za-z0-9._:-]{1,128}$` 且不含 `..`） |
+| `kv:write` | `PUT /api/plugin/kv/{key}` | 写入本插件命名空间下的 KV 值（单 key 上限 64 KiB，请求体 `{"value":"..."}`；`key` 须满足 `^[A-Za-z0-9._:-]{1,128}$` 且不含 `..`） |
+| `notify:send` | `POST /api/plugin/notify` | 经 BriDeck 门铃通道发送分级告警/恢复通知，载荷为 `{"title":"必填<=200字节","summary":"必填<=2000字节","severity":"info\|warn\|error","event_type":"可选<=64字节","metadata":{"k":"v"}}` |
 | `monitors:report` | `POST /api/plugin/monitors/report` | 上报本插件脱敏只读摘要，供管理页与只读汇总展示 |
 | `summary:read` | `GET /api/plugin/summary` | 只读查询宿主机汇总信息 |
 | `containers:read` | `GET /api/plugin/containers` | 只读查询容器列表 |

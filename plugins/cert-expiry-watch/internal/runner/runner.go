@@ -73,13 +73,18 @@ func (r *Runner) checker() *checker.Checker {
 
 // Execute validates config, checks all targets, runs callbacks (unless dry_run), and returns RunResult.
 func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
+	secrets := []string{req.APIToken, r.DefaultAuth}
+	if pt, ok := req.Config["plugin_token"].(string); ok && pt != "" {
+		secrets = append(secrets, pt)
+	}
+
 	cfg, err := config.ParseAndValidate(req.Config)
 	if err != nil {
 		return RunResult{
 			Status:  "error",
-			Summary: "配置校验失败：" + redact.Sanitize(err.Error(), req.APIToken, r.DefaultAuth),
+			Summary: "配置校验失败：" + redact.Sanitize(err.Error(), secrets...),
 			Detail: map[string]any{
-				"error":   redact.Sanitize(err.Error(), req.APIToken, r.DefaultAuth),
+				"error":   redact.Sanitize(err.Error(), secrets...),
 				"dry_run": req.DryRun,
 			},
 		}
@@ -109,18 +114,21 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	)
 
 	var (
-		notificationsSent int
-		recoveriesSent    int
-		monitorReported   bool
-		callbackWarnings  []string
+		notificationsSent     int
+		recoveriesSent        int
+		monitorReported       bool
+		callbackWarnings      []string
+		callbackSkippedReason string
 	)
 
 	if !req.DryRun {
-		client, clientErr := r.resolveBridge(req)
-		if clientErr != nil {
-			callbackWarnings = append(callbackWarnings, redact.Sanitize(clientErr.Error(), req.APIToken, r.DefaultAuth))
+		client, skipReason, clientErr := r.resolveBridge(req)
+		if skipReason != "" {
+			callbackSkippedReason = skipReason
+		} else if clientErr != nil {
+			callbackWarnings = append(callbackWarnings, redact.Sanitize(clientErr.Error(), secrets...))
 		} else if client != nil {
-			nSent, rSent, warns := r.processAlerts(ctx, client, cfg, results, now)
+			nSent, rSent, warns := r.processAlerts(ctx, client, cfg, results, now, secrets)
 			notificationsSent = nSent
 			recoveriesSent = rSent
 			callbackWarnings = append(callbackWarnings, warns...)
@@ -133,7 +141,7 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 				Counts:        counts,
 			}
 			if err := client.ReportMonitor(ctx, report); err != nil {
-				callbackWarnings = append(callbackWarnings, "monitors/report 失败: "+redact.Sanitize(err.Error(), req.APIToken, r.DefaultAuth))
+				callbackWarnings = append(callbackWarnings, "monitors/report 失败: "+redact.Sanitize(err.Error(), secrets...))
 			} else {
 				monitorReported = true
 			}
@@ -153,6 +161,9 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		"recoveries_sent":    recoveriesSent,
 		"monitor_reported":   monitorReported,
 	}
+	if callbackSkippedReason != "" {
+		detail["callback_skipped_reason"] = callbackSkippedReason
+	}
 	if len(callbackWarnings) > 0 {
 		detail["callback_warnings"] = callbackWarnings
 	}
@@ -164,9 +175,9 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	}
 }
 
-func (r *Runner) resolveBridge(req RunRequest) (bridge.Client, error) {
+func (r *Runner) resolveBridge(req RunRequest) (bridge.Client, string, error) {
 	if r.Bridge != nil {
-		return r.Bridge, nil
+		return r.Bridge, "", nil
 	}
 	apiURL := strings.TrimSpace(req.APIURL)
 	if apiURL == "" {
@@ -176,10 +187,14 @@ func (r *Runner) resolveBridge(req RunRequest) (bridge.Client, error) {
 	if apiToken == "" {
 		apiToken = strings.TrimSpace(r.DefaultAuth)
 	}
-	if apiURL == "" || apiToken == "" {
-		return nil, nil
+	if apiURL == "" {
+		return nil, "", nil
 	}
-	return bridge.NewHTTPClient(apiURL, apiToken)
+	if apiToken == "" {
+		return nil, "missing_plugin_token", nil
+	}
+	c, err := bridge.NewHTTPClient(apiURL, apiToken)
+	return c, "", err
 }
 
 func (r *Runner) checkAll(ctx context.Context, cfg config.Config) []checker.TargetResult {
@@ -223,13 +238,14 @@ func (r *Runner) processAlerts(
 	cfg config.Config,
 	results []checker.TargetResult,
 	now time.Time,
+	secrets []string,
 ) (int, int, []string) {
 	var warnings []string
 	state := alertState{Targets: map[string]alertEntry{}}
 
 	rawState, found, err := client.GetKV(ctx, kvStateKey)
 	if err != nil {
-		warnings = append(warnings, "kv 读取失败: "+redact.Sanitize(err.Error()))
+		warnings = append(warnings, "kv 读取失败: "+redact.Sanitize(err.Error(), secrets...))
 	} else if found && strings.TrimSpace(rawState) != "" {
 		if err := json.Unmarshal([]byte(rawState), &state); err != nil {
 			warnings = append(warnings, "kv 状态解析失败，已重置状态")
@@ -254,12 +270,17 @@ func (r *Runner) processAlerts(
 			if hadPrev && prev.Status != checker.StatusOK {
 				if cfg.NotifyOnAlert {
 					msg := bridge.NotifyMessage{
-						Title: fmt.Sprintf("[恢复] TLS 证书监控：%s", res.Target),
-						Body:  formatRecoveryBody(res),
-						Level: "info",
+						Title:     fmt.Sprintf("[恢复] TLS 证书监控：%s", res.Target),
+						Summary:   formatRecoveryBody(res),
+						Severity:  "info",
+						EventType: "cert_expiry_recovered",
+						Metadata: map[string]string{
+							"target": res.Target,
+							"status": res.Status,
+						},
 					}
 					if err := client.SendNotify(ctx, msg); err != nil {
-						warnings = append(warnings, "恢复通知发送失败: "+redact.Sanitize(err.Error()))
+						warnings = append(warnings, "恢复通知发送失败: "+redact.Sanitize(err.Error(), secrets...))
 						continue
 					}
 					recoveriesSent++
@@ -279,12 +300,17 @@ func (r *Runner) processAlerts(
 
 		if cfg.NotifyOnAlert && shouldNotify {
 			msg := bridge.NotifyMessage{
-				Title: fmt.Sprintf("[%s] TLS 证书告警：%s", statusLabel(res.Status), res.Target),
-				Body:  formatAlertBody(res),
-				Level: notifyLevel(res.Status),
+				Title:     fmt.Sprintf("[%s] TLS 证书告警：%s", statusLabel(res.Status), res.Target),
+				Summary:   formatAlertBody(res),
+				Severity:  notifySeverity(res.Status),
+				EventType: "cert_expiry_alert",
+				Metadata: map[string]string{
+					"target": res.Target,
+					"status": res.Status,
+				},
 			}
 			if err := client.SendNotify(ctx, msg); err != nil {
-				warnings = append(warnings, "告警通知发送失败: "+redact.Sanitize(err.Error()))
+				warnings = append(warnings, "告警通知发送失败: "+redact.Sanitize(err.Error(), secrets...))
 				continue
 			}
 			notificationsSent++
@@ -313,7 +339,7 @@ func (r *Runner) processAlerts(
 		encoded, err := json.Marshal(state)
 		if err == nil {
 			if err := client.PutKV(ctx, kvStateKey, string(encoded)); err != nil {
-				warnings = append(warnings, "kv 写入失败: "+redact.Sanitize(err.Error()))
+				warnings = append(warnings, "kv 写入失败: "+redact.Sanitize(err.Error(), secrets...))
 			}
 		}
 	}
@@ -338,10 +364,10 @@ func severityRank(status string) int {
 	}
 }
 
-func notifyLevel(status string) string {
+func notifySeverity(status string) string {
 	switch status {
 	case checker.StatusCritical, checker.StatusExpired, checker.StatusError:
-		return "critical"
+		return "error"
 	case checker.StatusWarn:
 		return "warn"
 	default:

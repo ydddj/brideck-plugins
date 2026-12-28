@@ -104,9 +104,9 @@ func ValidateIP(addr netip.Addr, allowPrivate bool) error {
 }
 
 // CheckTarget dials the target with strict DNS-rebinding-safe IP validation and inspects its TLS chain.
-func (c *Checker) CheckTarget(ctx context.Context, target config.Target, cfg config.Config) TargetResult {
+func (c *Checker) CheckTarget(ctx context.Context, target config.Target, cfg config.Config) (res TargetResult) {
 	start := time.Now()
-	res := TargetResult{
+	res = TargetResult{
 		Target: target.Address,
 		Host:   target.Host,
 		Port:   target.Port,
