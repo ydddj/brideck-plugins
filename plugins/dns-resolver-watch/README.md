@@ -3,7 +3,8 @@
 BriDeck（舰桥）官方 Tier 2 外部隔离插件：**DNS 解析健康与延迟巡检**。
 
 - **纯 Go 标准库实现**：零第三方依赖、零 shell 拼接、零 `/var/run/docker.sock` 访问。
-- **SSRF 与 DNS 重绑定防护**：每次连接 DNS 解析器前校验全部解析器 IP，默认拦截回环与 RFC1918 私网；即使开启 `allow_private_resolvers` 以巡检内网 AGH/smartdns，仍**始终硬拦截** `169.254.0.0/16`、`fe80::/10`、unspecified 与 multicast 地址。
+- **SSRF 与 DNS 重绑定防护**：每次连接 DNS 解析器前校验全部解析器 IP，默认拦截回环与 RFC1918 私网；即使开启 `allow_private_resolvers` 以巡检内网 AGH/smartdns，仍**始终硬拦截**云元数据地址（`fd00:ec2::254`、`169.254.169.254`、`169.254.170.2`、`100.100.100.200` 及 IPv4-mapped IPv6）、link-local（`169.254.0.0/16`、`fe80::/10`）、unspecified、广播与组播地址。
+- **探测与回调预算隔离**：当请求带截止时间时，自动为 KV 持久化、`notify:send` 与 `monitors:report` 预留收尾预算，避免慢/超时批次拖死告警与状态上报。
 - **双模式运行**：支持 `http` Sidecar（`plugin.json`）与 `command` 隔离单次执行（`plugin.command.json`），严格遵循 BriDeck `api_version: 1` 契约。
 - **Dry-Run 零副作用**：`dry_run: true` 时执行只读 DNS 探测并返回完整报告，严禁写 KV、发通知或上报状态。
 

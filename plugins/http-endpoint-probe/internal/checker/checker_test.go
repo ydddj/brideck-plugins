@@ -24,15 +24,24 @@ func TestValidateIPSSRFPolicy(t *testing.T) {
 		{"93.184.216.34", false, false},
 		{"127.0.0.1", false, true},
 		{"127.0.0.1", true, false},
+		{"::1", true, false},
 		{"10.0.0.1", false, true},
 		{"10.0.0.1", true, false},
 		{"100.64.1.1", false, true},
 		{"100.64.1.1", true, false},
 		{"169.254.169.254", false, true},
-		{"169.254.169.254", true, true},
+		{"169.254.169.254", true, true},        // Always hard-blocked
+		{"169.254.170.2", true, true},          // AWS ECS metadata hard-blocked
+		{"100.100.100.200", true, true},        // Alibaba Cloud metadata hard-blocked
+		{"fd00:ec2::254", false, true},         // AWS IMDSv2 IPv6 hard-blocked
+		{"fd00:ec2::254", true, true},          // AWS IMDSv2 IPv6 hard-blocked even when allowPrivate=true
+		{"::ffff:169.254.169.254", true, true}, // IPv4-mapped IPv6 metadata hard-blocked
+		{"::ffff:100.100.100.200", true, true}, // IPv4-mapped IPv6 Alibaba metadata hard-blocked
 		{"fe80::1", false, true},
 		{"fe80::1", true, true},
 		{"0.0.0.0", true, true},
+		{"::", true, true},
+		{"255.255.255.255", true, true},
 		{"224.0.0.1", true, true},
 	}
 
@@ -75,11 +84,20 @@ func TestCheckerHTTPAndHTTPSProbes(t *testing.T) {
 	mux.HandleFunc("/redir-2", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/ok", http.StatusFound)
 	})
+	mux.HandleFunc("/redir-secret-query", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/ok?token=leakedredirectsecret&view=1", http.StatusFound)
+	})
 	mux.HandleFunc("/redir-loop", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/redir-loop", http.StatusFound)
 	})
 	mux.HandleFunc("/redir-meta", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	})
+	mux.HandleFunc("/redir-meta-v6", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://[fd00:ec2::254]/latest/meta-data/", http.StatusFound)
+	})
+	mux.HandleFunc("/redir-meta-aliyun", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://100.100.100.200/latest/meta-data/", http.StatusFound)
 	})
 	mux.HandleFunc("/redir-file", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
@@ -106,14 +124,11 @@ func TestCheckerHTTPAndHTTPSProbes(t *testing.T) {
 		return ts[0]
 	}
 
-	t.Run("HTTP 200 ok and query secret redacted", func(t *testing.T) {
+	t.Run("HTTP 200 ok", func(t *testing.T) {
 		cfg := config.Config{ExpectedStatus: 200, WarnLatencyMs: 1500, TimeoutSeconds: 5, AllowPrivateTargets: true}
-		res := chk.CheckTarget(ctx, mustTarget(httpSrv.URL+"/ok?api_key=verysecret&probe=1"), cfg)
-		if res.Status != StatusOK || res.StatusCode != 200 || res.BodyTruncated {
+		res := chk.CheckTarget(ctx, mustTarget(httpSrv.URL+"/ok"), cfg)
+		if res.Status != StatusOK || res.StatusCode != 200 || res.BodyTruncated || res.StateKey == "" {
 			t.Fatalf("unexpected HTTP ok result: %+v", res)
-		}
-		if strings.Contains(res.Target, "verysecret") || !strings.Contains(res.Target, "api_key=<redacted>") {
-			t.Fatalf("target URL not properly redacted: %q", res.Target)
 		}
 	})
 
@@ -157,11 +172,16 @@ func TestCheckerHTTPAndHTTPSProbes(t *testing.T) {
 		}
 	})
 
-	t.Run("redirects enabled follows up to 3 hops", func(t *testing.T) {
+	t.Run("redirects enabled follows up to 3 hops and redacts redirect query secrets", func(t *testing.T) {
 		cfg := config.Config{ExpectedStatus: 200, WarnLatencyMs: 1500, TimeoutSeconds: 5, FollowRedirects: true, AllowPrivateTargets: true}
 		res := chk.CheckTarget(ctx, mustTarget(httpSrv.URL+"/redir-1"), cfg)
 		if res.Status != StatusOK || res.StatusCode != 200 || res.RedirectCount != 2 {
 			t.Fatalf("expected 2-hop redirect success, got %+v", res)
+		}
+
+		resQ := chk.CheckTarget(ctx, mustTarget(httpSrv.URL+"/redir-secret-query"), cfg)
+		if resQ.Status != StatusOK || strings.Contains(resQ.FinalURL, "leakedredirectsecret") || !strings.Contains(resQ.FinalURL, "token=<redacted>") {
+			t.Fatalf("expected FinalURL query redaction, got %+v", resQ)
 		}
 	})
 
@@ -173,11 +193,27 @@ func TestCheckerHTTPAndHTTPSProbes(t *testing.T) {
 		}
 	})
 
-	t.Run("redirect to cloud metadata blocked by SSRF", func(t *testing.T) {
+	t.Run("redirect to IPv4/IPv6/Alibaba cloud metadata blocked by SSRF", func(t *testing.T) {
 		cfg := config.Config{ExpectedStatus: 200, WarnLatencyMs: 1500, TimeoutSeconds: 5, FollowRedirects: true, AllowPrivateTargets: true}
-		res := chk.CheckTarget(ctx, mustTarget(httpSrv.URL+"/redir-meta"), cfg)
-		if res.Status != StatusError || res.ErrorCode != "ssrf_blocked" {
-			t.Fatalf("expected ssrf_blocked on metadata redirect, got %+v", res)
+		for _, path := range []string{"/redir-meta", "/redir-meta-v6", "/redir-meta-aliyun"} {
+			res := chk.CheckTarget(ctx, mustTarget(httpSrv.URL+path), cfg)
+			if res.Status != StatusError || res.ErrorCode != "ssrf_blocked" {
+				t.Fatalf("expected ssrf_blocked on %s, got %+v", path, res)
+			}
+		}
+	})
+
+	t.Run("direct IPv6 and Alibaba metadata hard blocked even with allow_private_targets=true", func(t *testing.T) {
+		cfg := config.Config{ExpectedStatus: 200, WarnLatencyMs: 1500, TimeoutSeconds: 5, AllowPrivateTargets: true}
+		for _, rawURL := range []string{
+			"http://[fd00:ec2::254]/latest/meta-data",
+			"http://100.100.100.200/latest/meta-data",
+			"http://[::ffff:169.254.169.254]/latest/meta-data",
+		} {
+			res := chk.CheckTarget(ctx, mustTarget(rawURL), cfg)
+			if res.Status != StatusError || res.ErrorCode != "ssrf_blocked" {
+				t.Fatalf("expected ssrf_blocked for %s, got %+v", rawURL, res)
+			}
 		}
 	})
 

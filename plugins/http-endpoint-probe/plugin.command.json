@@ -24,7 +24,7 @@
       "type": "string",
       "required": true,
       "placeholder": "https://example.com/healthz, http://10.1.1.10:8080/ready",
-      "help": "以逗号或换行分隔的 HTTP/HTTPS URL 列表，严禁携带 userinfo 凭据；日志与摘要自动脱敏敏感查询参数"
+      "help": "以逗号或换行分隔，仅允许纯净的 http(s)://host[:port][/path] 地址；严禁携带查询参数（?）、片段（#）或 userinfo 凭据"
     },
     {
       "key": "expected_status",

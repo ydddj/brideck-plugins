@@ -22,7 +22,7 @@ import (
 
 const (
 	maxStdinBytes  = 2 << 20 // 2 MiB
-	commandTimeout = 30 * time.Second
+	commandTimeout = 27 * time.Second
 )
 
 func main() {

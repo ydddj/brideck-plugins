@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,14 +27,20 @@ func newFakeBridge() *fakeBridge {
 	return &fakeBridge{kv: map[string]string{}}
 }
 
-func (f *fakeBridge) GetKV(_ context.Context, key string) (string, bool, error) {
+func (f *fakeBridge) GetKV(ctx context.Context, key string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	v, ok := f.kv[key]
 	return v, ok, nil
 }
 
-func (f *fakeBridge) PutKV(_ context.Context, key, value string) error {
+func (f *fakeBridge) PutKV(ctx context.Context, key, value string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kv[key] = value
@@ -41,31 +48,47 @@ func (f *fakeBridge) PutKV(_ context.Context, key, value string) error {
 	return nil
 }
 
-func (f *fakeBridge) SendNotify(_ context.Context, msg bridge.NotifyMessage) error {
+func (f *fakeBridge) SendNotify(ctx context.Context, msg bridge.NotifyMessage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.notifs = append(f.notifs, msg)
 	return nil
 }
 
-func (f *fakeBridge) ReportMonitor(_ context.Context, rep bridge.MonitorReport) error {
+func (f *fakeBridge) ReportMonitor(ctx context.Context, rep bridge.MonitorReport) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reports = append(f.reports, rep)
 	return nil
 }
 
-func TestRunnerCooldownRecoveryDryRunAndRedaction(t *testing.T) {
-	var fail atomic.Bool
-	fail.Store(true)
+func TestRunnerCooldownRecoveryIndependentTargetsAndDryRun(t *testing.T) {
+	var failA, failB atomic.Bool
+	failA.Store(true)
+	failB.Store(true)
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if fail.Load() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/svc-a", func(w http.ResponseWriter, r *http.Request) {
+		if failA.Load() {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-	}))
+	})
+	mux.HandleFunc("/svc-b", func(w http.ResponseWriter, r *http.Request) {
+		if failB.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 
 	fb := newFakeBridge()
@@ -77,7 +100,7 @@ func TestRunnerCooldownRecoveryDryRunAndRedaction(t *testing.T) {
 	}
 
 	baseCfg := map[string]any{
-		"targets":               ts.URL + "/healthz?token=topsecret123&env=test",
+		"targets":               ts.URL + "/svc-a, " + ts.URL + "/svc-b",
 		"expected_status":       float64(200),
 		"warn_latency_ms":       float64(1500),
 		"timeout_seconds":       float64(5),
@@ -96,40 +119,128 @@ func TestRunnerCooldownRecoveryDryRunAndRedaction(t *testing.T) {
 		t.Fatalf("dry_run caused side effects: puts=%d notifs=%d reports=%d", fb.puts, len(fb.notifs), len(fb.reports))
 	}
 
-	// 2. First real run failing -> 1 error alert (and secret query redacted), 1 KV write, 1 monitor report
+	// 2. First real run: both fail -> 2 independent alerts, 2 distinct hashed keys in KV
 	res1 := r.Execute(context.Background(), RunRequest{Trigger: "schedule", Config: baseCfg})
 	if res1.Detail["overall_health"] != "error" {
 		t.Fatalf("expected error overall_health, got %+v", res1.Detail)
 	}
-	if len(fb.notifs) != 1 || fb.notifs[0].Severity != "error" || fb.puts != 1 || len(fb.reports) != 1 {
-		t.Fatalf("unexpected side effects: notifs=%+v puts=%d reports=%d", fb.notifs, fb.puts, len(fb.reports))
+	if len(fb.notifs) != 2 || fb.puts != 1 || len(fb.reports) != 1 {
+		t.Fatalf("unexpected first run side effects: notifs=%d puts=%d reports=%d", len(fb.notifs), fb.puts, len(fb.reports))
 	}
-	if strings.Contains(fb.notifs[0].Title, "topsecret123") || strings.Contains(fb.notifs[0].Summary, "topsecret123") {
-		t.Fatalf("notification leaked query secret: %+v", fb.notifs[0])
+	var st alertState
+	if err := json.Unmarshal([]byte(fb.kv[kvStateKey]), &st); err != nil {
+		t.Fatalf("unmarshal alert state: %v", err)
+	}
+	if len(st.Targets) != 2 {
+		t.Fatalf("expected 2 independent KV state keys, got %+v", st.Targets)
+	}
+	for k := range st.Targets {
+		if len(k) != 64 || strings.Contains(k, "http") {
+			t.Fatalf("expected 64-char hashed KV state key decoupled from URL, got %q", k)
+		}
 	}
 
-	// 3. Within cooldown -> deduplicated
-	now = now.Add(15 * time.Minute)
+	// 3. Within cooldown: svc-a recovers while svc-b stays failing -> only svc-a sends recovery, svc-b stays muted
+	failA.Store(false)
+	now = now.Add(10 * time.Minute)
+	res2 := r.Execute(context.Background(), RunRequest{Trigger: "schedule", Config: baseCfg})
+	if res2.Detail["overall_health"] != "error" {
+		t.Fatalf("expected error while svc-b still fails, got %+v", res2.Detail)
+	}
+	if len(fb.notifs) != 3 || fb.notifs[2].Severity != "info" || !strings.Contains(fb.notifs[2].Title, "/svc-a") {
+		t.Fatalf("expected only svc-a recovery notification, got %+v", fb.notifs)
+	}
+
+	// 4. After cooldown (35 min from initial alert): svc-b re-notifies; svc-a stays quiet
+	now = now.Add(25 * time.Minute)
 	_ = r.Execute(context.Background(), RunRequest{Trigger: "schedule", Config: baseCfg})
-	if len(fb.notifs) != 1 {
-		t.Fatalf("expected cooldown dedup, got %d notifs", len(fb.notifs))
+	if len(fb.notifs) != 4 || fb.notifs[3].Severity != "error" || !strings.Contains(fb.notifs[3].Title, "/svc-b") {
+		t.Fatalf("expected svc-b re-notify after cooldown, got %+v", fb.notifs)
 	}
 
-	// 4. After cooldown -> re-notifies
-	now = now.Add(20 * time.Minute)
-	_ = r.Execute(context.Background(), RunRequest{Trigger: "schedule", Config: baseCfg})
-	if len(fb.notifs) != 2 {
-		t.Fatalf("expected re-notify after cooldown, got %d notifs", len(fb.notifs))
-	}
-
-	// 5. Recovery -> sends info notification
-	fail.Store(false)
+	// 5. svc-b recovers -> sends recovery notification and clears KV
+	failB.Store(false)
 	now = now.Add(5 * time.Minute)
 	resRec := r.Execute(context.Background(), RunRequest{Trigger: "schedule", Config: baseCfg})
 	if resRec.Detail["overall_health"] != "ok" {
-		t.Fatalf("expected ok after recovery, got %+v", resRec.Detail)
+		t.Fatalf("expected ok after full recovery, got %+v", resRec.Detail)
 	}
-	if len(fb.notifs) != 3 || fb.notifs[2].Severity != "info" || !strings.Contains(fb.notifs[2].Title, "恢复") {
-		t.Fatalf("expected recovery notification, got %+v", fb.notifs)
+	if len(fb.notifs) != 5 || fb.notifs[4].Severity != "info" || !strings.Contains(fb.notifs[4].Title, "/svc-b") {
+		t.Fatalf("expected svc-b recovery notification, got %+v", fb.notifs)
+	}
+}
+
+func TestRunnerProbeBudgetReservesCallbacks(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/hang1", func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/hang2", func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	fb := newFakeBridge()
+	r := &Runner{
+		Checker: checker.New(),
+		Bridge:  fb,
+	}
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+
+	res := r.Execute(parentCtx, RunRequest{
+		Trigger: "schedule",
+		Config: map[string]any{
+			"targets":               ts.URL + "/ok, " + ts.URL + "/hang1, " + ts.URL + "/hang2",
+			"expected_status":       float64(200),
+			"warn_latency_ms":       float64(1500),
+			"timeout_seconds":       float64(5),
+			"cooldown_minutes":      float64(30),
+			"notify_on_alert":       true,
+			"allow_private_targets": true,
+		},
+	})
+
+	if res.Status != "ok" {
+		t.Fatalf("expected RunResult status=ok, got %+v", res)
+	}
+	if parentCtx.Err() != nil {
+		t.Fatalf("parent context should still be valid for callbacks, got err=%v", parentCtx.Err())
+	}
+	targets, ok := res.Detail["targets"].([]checker.TargetResult)
+	if !ok || len(targets) != 3 {
+		t.Fatalf("expected 3 target results, got %+v", res.Detail["targets"])
+	}
+
+	okCount := 0
+	budgetExceededCount := 0
+	for _, tr := range targets {
+		switch {
+		case strings.HasSuffix(tr.Target, "/ok") && tr.Status == checker.StatusOK:
+			okCount++
+		case (strings.HasSuffix(tr.Target, "/hang1") || strings.HasSuffix(tr.Target, "/hang2")) &&
+			tr.Status == checker.StatusError && tr.ErrorCode == "probe_budget_exceeded":
+			budgetExceededCount++
+		default:
+			t.Fatalf("unexpected target result: %+v", tr)
+		}
+	}
+	if okCount != 1 || budgetExceededCount != 2 {
+		t.Fatalf("unexpected counts ok=%d budgetExceeded=%d", okCount, budgetExceededCount)
+	}
+	if fb.puts != 1 || len(fb.notifs) != 2 || len(fb.reports) != 1 {
+		t.Fatalf("expected KV write, 2 alerts, and 1 monitor report to succeed; got puts=%d notifs=%d reports=%d warnings=%v",
+			fb.puts, len(fb.notifs), len(fb.reports), res.Detail["callback_warnings"])
+	}
+	if reported, _ := res.Detail["monitor_reported"].(bool); !reported {
+		t.Fatalf("expected monitor_reported=true, got %+v", res.Detail)
+	}
+	if warns, exists := res.Detail["callback_warnings"]; exists {
+		t.Fatalf("expected no callback_warnings, got %v", warns)
 	}
 }

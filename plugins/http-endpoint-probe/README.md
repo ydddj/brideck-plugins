@@ -3,9 +3,9 @@
 BriDeck（舰桥）官方 Tier 2 外部隔离插件：**HTTP/HTTPS 服务探活与状态监控**。
 
 - **纯 Go 标准库实现**：零第三方依赖、零 shell 拼接、零 `/var/run/docker.sock` 访问。
-- **SSRF 与 DNS 重绑定防护**：禁用系统环境变量代理，自定义 `DialContext` 在建连前解析并校验全部目标 IP；默认拦截回环与 RFC1918 私网，即使开启 `allow_private_targets`，仍**始终硬拦截** `169.254.0.0/16`、`fe80::/10`、unspecified 与 multicast 地址。
+- **SSRF 与 DNS 重绑定防护**：禁用系统环境变量代理，自定义 `DialContext` 在建连前解析并校验全部目标 IP；默认拦截回环与 RFC1918 私网，即使开启 `allow_private_targets`，仍**始终硬拦截**云元数据地址（`fd00:ec2::254`、`169.254.169.254`、`169.254.170.2`、`100.100.100.200` 及 IPv4-mapped IPv6）、link-local（`169.254.0.0/16`、`fe80::/10`）、unspecified、广播与组播地址。
 - **受控重定向与响应体截断**：默认禁止重定向；开启 `follow_redirects` 时最多 3 跳且每跳复核协议与 SSRF 边界；响应体最多读取 `64 KiB` 即丢弃，防止大响应 OOM。
-- **全链路脱敏与 Dry-Run 零副作用**：拒绝 URL userinfo，自动脱敏敏感查询参数；`dry_run: true` 时严禁写 KV、发通知或上报状态。
+- **零凭据 URL 约束、预算隔离与 Dry-Run 零副作用**：配置校验严禁在 `targets` 中携带查询参数（`?`）、片段（`#`）或 `userinfo` 凭据（防止管理配置读回泄露）；探测阶段与回调收尾阶段显式切分超时预算，确保超时批次仍可完成 KV 写入、告警推送与监控上报；KV 冷却状态键采用规范化 URL 的 SHA-256 哈希，确保不同端点完全独立互不碰撞；`dry_run: true` 时严禁写 KV、发通知或上报状态。
 
 ---
 
@@ -13,7 +13,7 @@ BriDeck（舰桥）官方 Tier 2 外部隔离插件：**HTTP/HTTPS 服务探活�
 
 | 配置键 | 类型 | 默认值 | 范围/校验 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `targets` | `string` | （必填） | 逗号或换行分隔 | HTTP/HTTPS URL 列表，禁止 userinfo；日志自动脱敏敏感查询参数 |
+| `targets` | `string` | （必填） | 逗号或换行分隔 | 仅允许纯净的 `http(s)://host[:port][/path]` 地址；严禁携带查询参数（`?`）、片段（`#`）或 userinfo 凭据 |
 | `expected_status` | `number` | `200` | `100..599` | 期望响应 HTTP 状态码 |
 | `warn_latency_ms` | `number` | `1500` | `50..15000` | 状态码正常但延迟超过此值时判定为 `warn` |
 | `timeout_seconds` | `number` | `8` | `1..15` | 单目标请求超时（秒） |

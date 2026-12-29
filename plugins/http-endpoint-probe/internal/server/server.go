@@ -14,7 +14,7 @@ import (
 
 const (
 	MaxBodyBytes  = 2 << 20 // 2 MiB
-	RunTimeout    = 15 * time.Second
+	RunTimeout    = 14 * time.Second
 	HeaderToken   = "X-BriDeck-Plugin-Token"
 	HeaderRequest = "X-BriDeck-Request-Id"
 )

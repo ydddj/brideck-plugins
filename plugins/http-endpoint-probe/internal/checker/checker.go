@@ -28,7 +28,14 @@ const (
 )
 
 var (
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
+	limitedBroadcast = netip.MustParseAddr("255.255.255.255")
+	cloudMetadataIPs = map[netip.Addr]struct{}{
+		netip.MustParseAddr("fd00:ec2::254"):   {}, // AWS IMDSv2 IPv6
+		netip.MustParseAddr("169.254.169.254"): {}, // AWS/GCP/Azure/OpenStack metadata
+		netip.MustParseAddr("169.254.170.2"):   {}, // AWS ECS task metadata
+		netip.MustParseAddr("100.100.100.200"): {}, // Alibaba Cloud metadata
+	}
 	// ErrBlockedAddress indicates an SSRF-disallowed destination IP.
 	ErrBlockedAddress = errors.New("target IP address is blocked by SSRF policy")
 	// ErrTooManyRedirects indicates redirect hop limit was exceeded.
@@ -39,6 +46,7 @@ var (
 
 // TargetResult holds the sanitized HTTP/HTTPS probe result for a single target.
 type TargetResult struct {
+	StateKey      string `json:"-"`
 	Target        string `json:"target"`
 	FinalURL      string `json:"final_url,omitempty"`
 	Status        string `json:"status"`
@@ -72,7 +80,8 @@ func (c *Checker) resolver() *net.Resolver {
 }
 
 // ValidateIP enforces SSRF IP rules.
-// Cloud metadata / link-local (169.254.0.0/16, fe80::/10), unspecified, and multicast
+// Cloud metadata (fd00:ec2::254, 169.254.169.254, 169.254.170.2, 100.100.100.200),
+// link-local (169.254.0.0/16, fe80::/10), unspecified, broadcast, and multicast
 // addresses are ALWAYS hard-blocked regardless of allowPrivate.
 func ValidateIP(addr netip.Addr, allowPrivate bool) error {
 	if !addr.IsValid() {
@@ -80,6 +89,12 @@ func ValidateIP(addr netip.Addr, allowPrivate bool) error {
 	}
 	addr = addr.Unmap()
 
+	if _, isMetadata := cloudMetadataIPs[addr]; isMetadata {
+		return fmt.Errorf("%w: cloud metadata address", ErrBlockedAddress)
+	}
+	if addr == limitedBroadcast {
+		return fmt.Errorf("%w: broadcast address", ErrBlockedAddress)
+	}
 	if addr.IsUnspecified() {
 		return fmt.Errorf("%w: unspecified address", ErrBlockedAddress)
 	}
@@ -105,6 +120,7 @@ func ValidateIP(addr netip.Addr, allowPrivate bool) error {
 func (c *Checker) CheckTarget(ctx context.Context, target config.Target, cfg config.Config) (res TargetResult) {
 	start := time.Now()
 	res = TargetResult{
+		StateKey:     target.StateKey,
 		Target:       target.DisplayURL,
 		ExpectedCode: cfg.ExpectedStatus,
 	}

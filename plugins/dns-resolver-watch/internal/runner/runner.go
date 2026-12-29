@@ -19,7 +19,7 @@ const (
 	PluginID       = "dns-resolver-watch"
 	PluginVersion  = "1.0.0"
 	kvStateKey     = "alert_state"
-	maxConcurrency = 8
+	maxConcurrency = 16
 )
 
 // RunRequest matches the BriDeck external plugin execution payload.
@@ -95,7 +95,9 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		}
 	}
 
-	results := r.checkAll(ctx, cfg)
+	probeCtx, probeCancel := deriveProbeContext(ctx, req.DryRun)
+	results := r.checkAll(ctx, probeCtx, cfg)
+	probeCancel()
 	counts := map[string]int{
 		"total": len(results),
 		"ok":    0,
@@ -202,7 +204,40 @@ func (r *Runner) resolveBridge(req RunRequest) (bridge.Client, string, error) {
 	return c, "", err
 }
 
-func (r *Runner) checkAll(ctx context.Context, cfg config.Config) []checker.ProbeResult {
+func deriveProbeContext(ctx context.Context, dryRun bool) (context.Context, context.CancelFunc) {
+	if dryRun {
+		return ctx, func() {}
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}
+	}
+	remaining := time.Until(deadline)
+	reserve := computeCallbackReserve(remaining)
+	if reserve <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, deadline.Add(-reserve))
+}
+
+func computeCallbackReserve(remaining time.Duration) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	if remaining >= 6*time.Second {
+		reserve := remaining / 3
+		if reserve < 3*time.Second {
+			reserve = 3 * time.Second
+		}
+		if reserve > 4*time.Second {
+			reserve = 4 * time.Second
+		}
+		return reserve
+	}
+	return remaining / 2
+}
+
+func (r *Runner) checkAll(parentCtx, probeCtx context.Context, cfg config.Config) []checker.ProbeResult {
 	pairs := make([]probePair, 0, len(cfg.Resolvers)*len(cfg.Domains))
 	for _, res := range cfg.Resolvers {
 		for _, dom := range cfg.Domains {
@@ -222,19 +257,32 @@ func (r *Runner) checkAll(ctx context.Context, cfg config.Config) []checker.Prob
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
+			case <-probeCtx.Done():
+				code := "canceled"
+				msg := "inspection canceled"
+				if parentCtx.Err() == nil && probeCtx.Err() == context.DeadlineExceeded {
+					code = "probe_budget_exceeded"
+					msg = "probe phase budget exceeded before completion"
+				}
 				results[idx] = checker.ProbeResult{
 					Target:     p.resolver.Address + "|" + p.domain,
 					Resolver:   p.resolver.Address,
 					Domain:     p.domain,
 					RecordType: cfg.RecordType,
 					Status:     checker.StatusError,
-					ErrorCode:  "canceled",
-					Error:      "inspection canceled",
+					ErrorCode:  code,
+					Error:      msg,
 				}
 				return
 			}
-			results[idx] = chk.CheckPair(ctx, p.resolver, p.domain, cfg)
+			res := chk.CheckPair(probeCtx, p.resolver, p.domain, cfg)
+			if res.Status == checker.StatusError && parentCtx.Err() == nil && probeCtx.Err() == context.DeadlineExceeded {
+				if res.ErrorCode == "timeout" || res.ErrorCode == "dns_error" || res.ErrorCode == "resolver_lookup_failed" || res.ErrorCode == "canceled" {
+					res.ErrorCode = "probe_budget_exceeded"
+					res.Error = "probe phase budget exceeded before completion"
+				}
+			}
+			results[idx] = res
 		}(i, pair)
 	}
 	wg.Wait()

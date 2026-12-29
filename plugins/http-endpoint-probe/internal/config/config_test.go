@@ -8,7 +8,7 @@ import (
 
 func TestParseAndValidateValidCases(t *testing.T) {
 	raw := map[string]any{
-		"targets":               "https://example.com/healthz?token=supersecret&check=1, http://10.1.1.10:8080/ready",
+		"targets":               "https://Example.COM/healthz, https://example.com:443/healthz, http://10.1.1.10:8080/ready, http://10.1.1.10:8080/live",
 		"expected_status":       float64(204),
 		"warn_latency_ms":       float64(1000),
 		"timeout_seconds":       float64(6),
@@ -22,15 +22,18 @@ func TestParseAndValidateValidCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(cfg.Targets) != 2 {
-		t.Fatalf("expected 2 targets, got %d", len(cfg.Targets))
+	if len(cfg.Targets) != 3 {
+		t.Fatalf("expected 3 deduplicated targets, got %d: %+v", len(cfg.Targets), cfg.Targets)
 	}
-	if strings.Contains(cfg.Targets[0].DisplayURL, "supersecret") {
-		t.Fatalf("DisplayURL leaked secret query value: %q", cfg.Targets[0].DisplayURL)
+	if cfg.Targets[0].DisplayURL != "https://example.com/healthz" {
+		t.Fatalf("unexpected DisplayURL: %q", cfg.Targets[0].DisplayURL)
+	}
+	if len(cfg.Targets[0].StateKey) != 64 || cfg.Targets[1].StateKey == cfg.Targets[2].StateKey {
+		t.Fatalf("expected distinct 64-char SHA-256 StateKey per target, got %+v", cfg.Targets)
 	}
 	b, _ := json.Marshal(cfg.Targets[0])
-	if strings.Contains(string(b), "supersecret") {
-		t.Fatalf("JSON marshaled Target leaked RawURL secret: %s", string(b))
+	if strings.Contains(string(b), cfg.Targets[0].StateKey) {
+		t.Fatalf("StateKey should be omitted from JSON output: %s", string(b))
 	}
 	if cfg.ExpectedStatus != 204 || cfg.WarnLatencyMs != 1000 || !cfg.FollowRedirects {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
@@ -45,6 +48,10 @@ func TestParseAndValidateInvalidCases(t *testing.T) {
 		{"nil config", nil},
 		{"missing targets", map[string]any{}},
 		{"userinfo rejected", map[string]any{"targets": "https://admin:secret@example.com/health"}},
+		{"query token rejected", map[string]any{"targets": "https://example.com/health?token=abc123"}},
+		{"query param rejected", map[string]any{"targets": "https://example.com/health?foo=bar"}},
+		{"empty query rejected", map[string]any{"targets": "https://example.com/health?"}},
+		{"fragment rejected", map[string]any{"targets": "https://example.com/health#section"}},
 		{"ftp scheme rejected", map[string]any{"targets": "ftp://example.com/file"}},
 		{"file scheme rejected", map[string]any{"targets": "file:///etc/passwd"}},
 		{"bare host without scheme rejected", map[string]any{"targets": "example.com/health"}},

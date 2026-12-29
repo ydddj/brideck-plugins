@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -19,7 +21,7 @@ const (
 	PluginID       = "http-endpoint-probe"
 	PluginVersion  = "1.0.0"
 	kvStateKey     = "alert_state"
-	maxConcurrency = 8
+	maxConcurrency = 16
 )
 
 // RunRequest matches the BriDeck external plugin execution payload.
@@ -90,7 +92,9 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		}
 	}
 
-	results := r.checkAll(ctx, cfg)
+	probeCtx, probeCancel := deriveProbeContext(ctx, req.DryRun)
+	results := r.checkAll(ctx, probeCtx, cfg)
+	probeCancel()
 	counts := map[string]int{
 		"total": len(results),
 		"ok":    0,
@@ -196,7 +200,48 @@ func (r *Runner) resolveBridge(req RunRequest) (bridge.Client, string, error) {
 	return c, "", err
 }
 
-func (r *Runner) checkAll(ctx context.Context, cfg config.Config) []checker.TargetResult {
+func deriveProbeContext(ctx context.Context, dryRun bool) (context.Context, context.CancelFunc) {
+	if dryRun {
+		return ctx, func() {}
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}
+	}
+	remaining := time.Until(deadline)
+	reserve := computeCallbackReserve(remaining)
+	if reserve <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, deadline.Add(-reserve))
+}
+
+func computeCallbackReserve(remaining time.Duration) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	if remaining >= 6*time.Second {
+		reserve := remaining / 3
+		if reserve < 3*time.Second {
+			reserve = 3 * time.Second
+		}
+		if reserve > 4*time.Second {
+			reserve = 4 * time.Second
+		}
+		return reserve
+	}
+	return remaining / 2
+}
+
+func stateKeyForResult(res checker.TargetResult) string {
+	if res.StateKey != "" {
+		return res.StateKey
+	}
+	sum := sha256.Sum256([]byte(res.Target))
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *Runner) checkAll(parentCtx, probeCtx context.Context, cfg config.Config) []checker.TargetResult {
 	results := make([]checker.TargetResult, len(cfg.Targets))
 	sem := make(chan struct{}, maxConcurrency)
 	var wg sync.WaitGroup
@@ -209,22 +254,39 @@ func (r *Runner) checkAll(ctx context.Context, cfg config.Config) []checker.Targ
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
+			case <-probeCtx.Done():
+				code := "canceled"
+				msg := "inspection canceled"
+				if parentCtx.Err() == nil && probeCtx.Err() == context.DeadlineExceeded {
+					code = "probe_budget_exceeded"
+					msg = "probe phase budget exceeded before completion"
+				}
 				results[idx] = checker.TargetResult{
+					StateKey:     t.StateKey,
 					Target:       t.DisplayURL,
 					ExpectedCode: cfg.ExpectedStatus,
 					Status:       checker.StatusError,
-					ErrorCode:    "canceled",
-					Error:        "inspection canceled",
+					ErrorCode:    code,
+					Error:        msg,
 				}
 				return
 			}
-			results[idx] = chk.CheckTarget(ctx, t, cfg)
+			res := chk.CheckTarget(probeCtx, t, cfg)
+			if res.Status == checker.StatusError && parentCtx.Err() == nil && probeCtx.Err() == context.DeadlineExceeded {
+				if res.ErrorCode == "timeout" || res.ErrorCode == "request_failed" || res.ErrorCode == "body_read_failed" || res.ErrorCode == "canceled" {
+					res.ErrorCode = "probe_budget_exceeded"
+					res.Error = "probe phase budget exceeded before completion"
+				}
+			}
+			results[idx] = res
 		}(i, target)
 	}
 	wg.Wait()
 
 	sort.Slice(results, func(i, j int) bool {
+		if results[i].Target == results[j].Target {
+			return results[i].StateKey < results[j].StateKey
+		}
 		return results[i].Target < results[j].Target
 	})
 	return results
@@ -261,8 +323,9 @@ func (r *Runner) processAlerts(
 	stateChanged := false
 
 	for _, res := range results {
-		activeSet[res.Target] = struct{}{}
-		prev, hadPrev := state.Targets[res.Target]
+		stateKey := stateKeyForResult(res)
+		activeSet[stateKey] = struct{}{}
+		prev, hadPrev := state.Targets[stateKey]
 
 		if res.Status == checker.StatusOK {
 			if hadPrev && prev.Status != checker.StatusOK {
@@ -283,7 +346,7 @@ func (r *Runner) processAlerts(
 					}
 					recoveriesSent++
 				}
-				delete(state.Targets, res.Target)
+				delete(state.Targets, stateKey)
 				stateChanged = true
 			}
 			continue
@@ -311,13 +374,13 @@ func (r *Runner) processAlerts(
 				continue
 			}
 			notificationsSent++
-			state.Targets[res.Target] = alertEntry{
+			state.Targets[stateKey] = alertEntry{
 				Status:         res.Status,
 				LastNotifiedAt: now.Unix(),
 			}
 			stateChanged = true
 		} else if !hadPrev || prev.Status != res.Status {
-			state.Targets[res.Target] = alertEntry{
+			state.Targets[stateKey] = alertEntry{
 				Status:         res.Status,
 				LastNotifiedAt: prev.LastNotifiedAt,
 			}

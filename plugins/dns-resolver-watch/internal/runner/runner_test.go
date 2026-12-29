@@ -25,14 +25,20 @@ func newFakeBridge() *fakeBridge {
 	return &fakeBridge{kv: map[string]string{}}
 }
 
-func (f *fakeBridge) GetKV(_ context.Context, key string) (string, bool, error) {
+func (f *fakeBridge) GetKV(ctx context.Context, key string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	v, ok := f.kv[key]
 	return v, ok, nil
 }
 
-func (f *fakeBridge) PutKV(_ context.Context, key, value string) error {
+func (f *fakeBridge) PutKV(ctx context.Context, key, value string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kv[key] = value
@@ -40,14 +46,20 @@ func (f *fakeBridge) PutKV(_ context.Context, key, value string) error {
 	return nil
 }
 
-func (f *fakeBridge) SendNotify(_ context.Context, msg bridge.NotifyMessage) error {
+func (f *fakeBridge) SendNotify(ctx context.Context, msg bridge.NotifyMessage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.notifs = append(f.notifs, msg)
 	return nil
 }
 
-func (f *fakeBridge) ReportMonitor(_ context.Context, rep bridge.MonitorReport) error {
+func (f *fakeBridge) ReportMonitor(ctx context.Context, rep bridge.MonitorReport) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reports = append(f.reports, rep)
@@ -199,5 +211,62 @@ func TestRunnerCooldownRecoveryAndDryRun(t *testing.T) {
 	}
 	if len(fb.notifs) != 3 || fb.notifs[2].Severity != "info" || !strings.Contains(fb.notifs[2].Title, "恢复") {
 		t.Fatalf("expected recovery notification, got %+v", fb.notifs)
+	}
+}
+
+func TestRunnerProbeBudgetReservesCallbacks(t *testing.T) {
+	// Blackhole UDP socket that never replies, forcing probe timeout beyond parent budget.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen blackhole udp: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	fb := newFakeBridge()
+	r := &Runner{
+		Checker: checker.New(),
+		Bridge:  fb,
+	}
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+
+	res := r.Execute(parentCtx, RunRequest{
+		Trigger: "schedule",
+		Config: map[string]any{
+			"resolvers":               pc.LocalAddr().String(),
+			"domains":                 "a.example, b.example, c.example",
+			"record_type":             "A",
+			"timeout_seconds":         float64(5),
+			"cooldown_minutes":        float64(30),
+			"notify_on_alert":         true,
+			"allow_private_resolvers": true,
+		},
+	})
+
+	if res.Status != "ok" {
+		t.Fatalf("expected RunResult status=ok, got %+v", res)
+	}
+	if parentCtx.Err() != nil {
+		t.Fatalf("parent context should still be valid after probe cutoff, got err=%v", parentCtx.Err())
+	}
+	probes, ok := res.Detail["probes"].([]checker.ProbeResult)
+	if !ok || len(probes) != 3 {
+		t.Fatalf("expected 3 probes, got %+v", res.Detail["probes"])
+	}
+	for _, p := range probes {
+		if p.Status != checker.StatusError || p.ErrorCode != "probe_budget_exceeded" {
+			t.Fatalf("expected probe_budget_exceeded for %s, got %+v", p.Target, p)
+		}
+	}
+	if fb.puts != 1 || len(fb.notifs) != 3 || len(fb.reports) != 1 {
+		t.Fatalf("expected KV write, 3 alerts, and 1 monitor report to succeed; got puts=%d notifs=%d reports=%d warnings=%v",
+			fb.puts, len(fb.notifs), len(fb.reports), res.Detail["callback_warnings"])
+	}
+	if reported, _ := res.Detail["monitor_reported"].(bool); !reported {
+		t.Fatalf("expected monitor_reported=true, got %+v", res.Detail)
+	}
+	if warns, exists := res.Detail["callback_warnings"]; exists {
+		t.Fatalf("expected no callback_warnings, got %v", warns)
 	}
 }

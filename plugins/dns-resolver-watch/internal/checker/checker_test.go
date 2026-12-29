@@ -176,15 +176,25 @@ func TestValidateIPSSRFPolicy(t *testing.T) {
 		{"2606:4700:4700::1111", false, false},
 		{"127.0.0.1", false, true},
 		{"127.0.0.1", true, false},
+		{"::1", true, false},
 		{"10.1.1.2", false, true},
 		{"10.1.1.2", true, false},
+		{"10.0.0.1", true, false},
 		{"100.64.0.1", false, true},
 		{"100.64.0.1", true, false},
 		{"169.254.169.254", false, true},
-		{"169.254.169.254", true, true}, // Always hard-blocked
+		{"169.254.169.254", true, true},        // Always hard-blocked
+		{"169.254.170.2", true, true},          // AWS ECS metadata hard-blocked
+		{"100.100.100.200", true, true},        // Alibaba Cloud metadata hard-blocked
+		{"fd00:ec2::254", false, true},         // AWS IMDSv2 IPv6 hard-blocked
+		{"fd00:ec2::254", true, true},          // AWS IMDSv2 IPv6 hard-blocked even when allowPrivate=true
+		{"::ffff:169.254.169.254", true, true}, // IPv4-mapped IPv6 metadata hard-blocked
+		{"::ffff:100.100.100.200", true, true}, // IPv4-mapped IPv6 Alibaba metadata hard-blocked
 		{"fe80::1", false, true},
 		{"fe80::1", true, true}, // Always hard-blocked
 		{"0.0.0.0", true, true}, // Always hard-blocked
+		{"::", true, true},      // Always hard-blocked
+		{"255.255.255.255", true, true},
 		{"224.0.0.1", true, true},
 	}
 
@@ -285,12 +295,19 @@ func TestCheckerMockUDPQueries(t *testing.T) {
 		}
 	})
 
-	t.Run("metadata link-local hard blocked even when allow_private_resolvers=true", func(t *testing.T) {
-		meta := config.ResolverTarget{Raw: "169.254.169.254:53", Host: "169.254.169.254", Port: "53", Address: "169.254.169.254:53"}
+	t.Run("metadata IPv4/IPv6/Alibaba hard blocked even when allow_private_resolvers=true", func(t *testing.T) {
 		cfg := config.Config{RecordType: "A", WarnLatencyMs: 500, TimeoutSeconds: 2, AllowPrivateResolvers: true}
-		res := chk.CheckPair(ctx, meta, "ok.example", cfg)
-		if res.Status != StatusError || res.ErrorCode != "ssrf_blocked" {
-			t.Fatalf("expected ssrf_blocked for metadata IP, got %+v", res)
+		blockedResolvers := []config.ResolverTarget{
+			{Raw: "169.254.169.254:53", Host: "169.254.169.254", Port: "53", Address: "169.254.169.254:53"},
+			{Raw: "[fd00:ec2::254]:53", Host: "fd00:ec2::254", Port: "53", Address: "[fd00:ec2::254]:53"},
+			{Raw: "100.100.100.200:53", Host: "100.100.100.200", Port: "53", Address: "100.100.100.200:53"},
+			{Raw: "[::ffff:169.254.169.254]:53", Host: "::ffff:169.254.169.254", Port: "53", Address: "[::ffff:169.254.169.254]:53"},
+		}
+		for _, target := range blockedResolvers {
+			res := chk.CheckPair(ctx, target, "ok.example", cfg)
+			if res.Status != StatusError || res.ErrorCode != "ssrf_blocked" {
+				t.Fatalf("expected ssrf_blocked for metadata IP %s, got %+v", target.Host, res)
+			}
 		}
 	})
 }

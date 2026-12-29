@@ -1,16 +1,17 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
-
-	"github.com/brideck/brideck-plugins/plugins/http-endpoint-probe/internal/redact"
 )
 
 const (
@@ -21,14 +22,17 @@ const (
 	MaxTargets             = 100
 )
 
-// Target represents a validated HTTP/HTTPS endpoint target.
-// RawURL is intentionally omitted from JSON serialization to prevent leaking sensitive query parameters.
+// Target represents a validated, credential-free HTTP/HTTPS endpoint target.
+// StateKey is the SHA-256 hash of CanonicalURL so alert cooldown/recovery tracking
+// is strictly decoupled from human-readable display strings and collision-free.
 type Target struct {
-	RawURL     string `json:"-"`
-	DisplayURL string `json:"display_url"`
-	Scheme     string `json:"scheme"`
-	Host       string `json:"host"`
-	Port       string `json:"port"`
+	RawURL       string `json:"-"`
+	CanonicalURL string `json:"-"`
+	StateKey     string `json:"-"`
+	DisplayURL   string `json:"display_url"`
+	Scheme       string `json:"scheme"`
+	Host         string `json:"host"`
+	Port         string `json:"port"`
 }
 
 // Config is the validated plugin configuration.
@@ -164,10 +168,10 @@ func ParseTargets(input string) ([]Target, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seen[t.RawURL]; dup {
+		if _, dup := seen[t.StateKey]; dup {
 			continue
 		}
-		seen[t.RawURL] = struct{}{}
+		seen[t.StateKey] = struct{}{}
 		out = append(out, t)
 		if len(out) > MaxTargets {
 			return nil, fmt.Errorf("too many targets (max %d)", MaxTargets)
@@ -185,6 +189,12 @@ func parseSingleTarget(token string) (Target, error) {
 			return Target{}, errors.New("target URL contains illegal whitespace or control characters")
 		}
 	}
+	if strings.Contains(token, "?") {
+		return Target{}, errors.New("target URL must not contain query parameters")
+	}
+	if strings.Contains(token, "#") {
+		return Target{}, errors.New("target URL must not contain URL fragments")
+	}
 
 	u, err := url.Parse(token)
 	if err != nil {
@@ -197,6 +207,12 @@ func parseSingleTarget(token string) (Target, error) {
 	if u.User != nil {
 		return Target{}, errors.New("target URL must not contain userinfo credentials")
 	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return Target{}, errors.New("target URL must not contain query parameters")
+	}
+	if u.Fragment != "" {
+		return Target{}, errors.New("target URL must not contain URL fragments")
+	}
 	if u.Host == "" {
 		return Target{}, errors.New("target URL missing host")
 	}
@@ -206,29 +222,49 @@ func parseSingleTarget(token string) (Target, error) {
 		return Target{}, err
 	}
 
-	port := u.Port()
-	if port != "" {
-		portNum, err := strconv.Atoi(port)
+	explicitPort := u.Port()
+	defaultPort := "80"
+	if scheme == "https" {
+		defaultPort = "443"
+	}
+	port := defaultPort
+	if explicitPort != "" {
+		portNum, err := strconv.Atoi(explicitPort)
 		if err != nil || portNum < 1 || portNum > 65535 {
-			return Target{}, fmt.Errorf("invalid target port %q", port)
+			return Target{}, fmt.Errorf("invalid target port %q", explicitPort)
 		}
 		port = strconv.Itoa(portNum)
-	} else if scheme == "https" {
-		port = "443"
-	} else {
-		port = "80"
 	}
 
-	u.Scheme = scheme
-	u.Fragment = ""
-	normalizedRaw := u.String()
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+
+	canonicalHostPort := net.JoinHostPort(host, port)
+	canonicalURL := scheme + "://" + canonicalHostPort + path
+
+	displayHost := host
+	if strings.Contains(host, ":") {
+		displayHost = "[" + host + "]"
+	}
+	displayAuthority := displayHost
+	if port != defaultPort {
+		displayAuthority = net.JoinHostPort(host, port)
+	}
+	displayURL := scheme + "://" + displayAuthority + path
+
+	sum := sha256.Sum256([]byte(canonicalURL))
+	stateKey := hex.EncodeToString(sum[:])
 
 	return Target{
-		RawURL:     normalizedRaw,
-		DisplayURL: redact.SanitizeURL(normalizedRaw),
-		Scheme:     scheme,
-		Host:       host,
-		Port:       port,
+		RawURL:       displayURL,
+		CanonicalURL: canonicalURL,
+		StateKey:     stateKey,
+		DisplayURL:   displayURL,
+		Scheme:       scheme,
+		Host:         host,
+		Port:         port,
 	}, nil
 }
 
