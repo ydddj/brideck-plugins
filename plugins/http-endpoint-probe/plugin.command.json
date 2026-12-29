@@ -22,6 +22,7 @@
       "key": "targets",
       "label": "探活目标 URL 列表",
       "type": "string",
+      "format": "pure_http_url_list",
       "required": true,
       "placeholder": "https://example.com/healthz, http://10.1.1.10:8080/ready",
       "help": "以逗号或换行分隔，仅允许纯净的 http(s)://host[:port][/path] 地址；严禁携带查询参数（?）、片段（#）或 userinfo 凭据"

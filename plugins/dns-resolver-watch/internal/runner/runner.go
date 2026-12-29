@@ -16,10 +16,13 @@ import (
 )
 
 const (
-	PluginID       = "dns-resolver-watch"
-	PluginVersion  = "1.0.0"
-	kvStateKey     = "alert_state"
-	maxConcurrency = 16
+	PluginID                  = "dns-resolver-watch"
+	PluginVersion             = "1.0.0"
+	kvStateKey                = "alert_state"
+	maxConcurrency            = 16
+	defaultNotifyPhaseTimeout = 10 * time.Second
+	maxNotifyTailReserve      = 500 * time.Millisecond
+	minNotifyCallBudget       = 25 * time.Millisecond
 )
 
 // RunRequest matches the BriDeck external plugin execution payload.
@@ -60,6 +63,13 @@ type alertState struct {
 type probePair struct {
 	resolver config.ResolverTarget
 	domain   string
+}
+
+type pendingNotification struct {
+	stateKey   string
+	isRecovery bool
+	status     string
+	msg        bridge.NotifyMessage
 }
 
 func (r *Runner) now() time.Time {
@@ -134,11 +144,6 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		} else if clientErr != nil {
 			callbackWarnings = append(callbackWarnings, redact.Sanitize(clientErr.Error(), secrets...))
 		} else if client != nil {
-			nSent, rSent, warns := r.processAlerts(ctx, client, cfg, results, now, secrets)
-			notificationsSent = nSent
-			recoveriesSent = rSent
-			callbackWarnings = append(callbackWarnings, warns...)
-
 			report := bridge.MonitorReport{
 				PluginID:      PluginID,
 				OverallHealth: overallHealth,
@@ -146,11 +151,11 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 				CheckedAt:     now.Format(time.RFC3339),
 				Counts:        counts,
 			}
-			if err := client.ReportMonitor(ctx, report); err != nil {
-				callbackWarnings = append(callbackWarnings, "monitors/report 失败: "+redact.Sanitize(err.Error(), secrets...))
-			} else {
-				monitorReported = true
-			}
+			nSent, rSent, reported, warns := r.runCallbacks(ctx, client, cfg, results, report, now, secrets)
+			notificationsSent = nSent
+			recoveriesSent = rSent
+			monitorReported = reported
+			callbackWarnings = append(callbackWarnings, warns...)
 		}
 	}
 
@@ -237,6 +242,44 @@ func computeCallbackReserve(remaining time.Duration) time.Duration {
 	return remaining / 2
 }
 
+func deriveNotifyContext(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	if ctx.Err() != nil {
+		return ctx, func() {}, false
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		nctx, cancel := context.WithTimeout(ctx, defaultNotifyPhaseTimeout)
+		return nctx, cancel, true
+	}
+	remaining := time.Until(deadline)
+	if remaining <= minNotifyCallBudget {
+		return ctx, func() {}, false
+	}
+	var tailReserve time.Duration
+	if remaining >= time.Second {
+		tailReserve = remaining / 5
+		if tailReserve > maxNotifyTailReserve {
+			tailReserve = maxNotifyTailReserve
+		}
+	} else {
+		tailReserve = remaining / 4
+	}
+	notifyBudget := remaining - tailReserve
+	if notifyBudget < minNotifyCallBudget {
+		return ctx, func() {}, false
+	}
+	nctx, cancel := context.WithTimeout(ctx, notifyBudget)
+	return nctx, cancel, true
+}
+
+func persistAlertState(ctx context.Context, client bridge.Client, state alertState) error {
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return client.PutKV(ctx, kvStateKey, string(encoded))
+}
+
 func (r *Runner) checkAll(parentCtx, probeCtx context.Context, cfg config.Config) []checker.ProbeResult {
 	pairs := make([]probePair, 0, len(cfg.Resolvers)*len(cfg.Domains))
 	for _, res := range cfg.Resolvers {
@@ -293,14 +336,15 @@ func (r *Runner) checkAll(parentCtx, probeCtx context.Context, cfg config.Config
 	return results
 }
 
-func (r *Runner) processAlerts(
+func (r *Runner) runCallbacks(
 	ctx context.Context,
 	client bridge.Client,
 	cfg config.Config,
 	results []checker.ProbeResult,
+	report bridge.MonitorReport,
 	now time.Time,
 	secrets []string,
-) (int, int, []string) {
+) (int, int, bool, []string) {
 	var warnings []string
 	state := alertState{Targets: map[string]alertEntry{}}
 
@@ -319,9 +363,8 @@ func (r *Runner) processAlerts(
 
 	activeSet := make(map[string]struct{}, len(results))
 	cooldown := time.Duration(cfg.CooldownMinutes) * time.Minute
-	notificationsSent := 0
-	recoveriesSent := 0
-	stateChanged := false
+	coreStateChanged := false
+	pending := make([]pendingNotification, 0)
 
 	for _, res := range results {
 		activeSet[res.Target] = struct{}{}
@@ -330,86 +373,144 @@ func (r *Runner) processAlerts(
 		if res.Status == checker.StatusOK {
 			if hadPrev && prev.Status != checker.StatusOK {
 				if cfg.NotifyOnAlert {
-					msg := bridge.NotifyMessage{
-						Title:     fmt.Sprintf("[恢复] DNS 解析巡检：%s (%s)", res.Domain, res.Resolver),
-						Summary:   formatRecoveryBody(res),
-						Severity:  "info",
-						EventType: "dns_resolver_recovered",
-						Metadata: map[string]string{
-							"resolver":    res.Resolver,
-							"domain":      res.Domain,
-							"record_type": res.RecordType,
-							"status":      res.Status,
+					pending = append(pending, pendingNotification{
+						stateKey:   res.Target,
+						isRecovery: true,
+						status:     res.Status,
+						msg: bridge.NotifyMessage{
+							Title:     fmt.Sprintf("[恢复] DNS 解析巡检：%s (%s)", res.Domain, res.Resolver),
+							Summary:   formatRecoveryBody(res),
+							Severity:  "info",
+							EventType: "dns_resolver_recovered",
+							Metadata: map[string]string{
+								"resolver":    res.Resolver,
+								"domain":      res.Domain,
+								"record_type": res.RecordType,
+								"status":      res.Status,
+							},
 						},
-					}
-					if err := client.SendNotify(ctx, msg); err != nil {
-						warnings = append(warnings, "恢复通知发送失败: "+redact.Sanitize(err.Error(), secrets...))
-						continue
-					}
-					recoveriesSent++
+					})
+				} else {
+					delete(state.Targets, res.Target)
+					coreStateChanged = true
 				}
-				delete(state.Targets, res.Target)
-				stateChanged = true
 			}
 			continue
 		}
 
 		// Target is in warn / error state.
+		escalated := hadPrev && severityRank(res.Status) > severityRank(prev.Status)
 		shouldNotify := !hadPrev ||
 			prev.Status == checker.StatusOK ||
-			severityRank(res.Status) > severityRank(prev.Status) ||
+			escalated ||
 			cfg.CooldownMinutes == 0 ||
 			now.Sub(time.Unix(prev.LastNotifiedAt, 0)) >= cooldown
 
+		// Persist core inspection/fault status before monitor report and notify:send,
+		// without prematurely stamping LastNotifiedAt so failed alerts do not swallow cooldown.
+		if !hadPrev || prev.Status != res.Status {
+			lastNotified := prev.LastNotifiedAt
+			if cfg.NotifyOnAlert && escalated {
+				lastNotified = 0
+			}
+			state.Targets[res.Target] = alertEntry{
+				Status:         res.Status,
+				LastNotifiedAt: lastNotified,
+			}
+			coreStateChanged = true
+		}
+
 		if cfg.NotifyOnAlert && shouldNotify {
-			msg := bridge.NotifyMessage{
-				Title:     fmt.Sprintf("[%s] DNS 解析告警：%s (%s)", statusLabel(res.Status), res.Domain, res.Resolver),
-				Summary:   formatAlertBody(res, cfg.WarnLatencyMs),
-				Severity:  notifySeverity(res.Status),
-				EventType: "dns_resolver_alert",
-				Metadata: map[string]string{
-					"resolver":    res.Resolver,
-					"domain":      res.Domain,
-					"record_type": res.RecordType,
-					"status":      res.Status,
+			pending = append(pending, pendingNotification{
+				stateKey:   res.Target,
+				isRecovery: false,
+				status:     res.Status,
+				msg: bridge.NotifyMessage{
+					Title:     fmt.Sprintf("[%s] DNS 解析告警：%s (%s)", statusLabel(res.Status), res.Domain, res.Resolver),
+					Summary:   formatAlertBody(res, cfg.WarnLatencyMs),
+					Severity:  notifySeverity(res.Status),
+					EventType: "dns_resolver_alert",
+					Metadata: map[string]string{
+						"resolver":    res.Resolver,
+						"domain":      res.Domain,
+						"record_type": res.RecordType,
+						"status":      res.Status,
+					},
 				},
-			}
-			if err := client.SendNotify(ctx, msg); err != nil {
-				warnings = append(warnings, "告警通知发送失败: "+redact.Sanitize(err.Error(), secrets...))
-				continue
-			}
-			notificationsSent++
-			state.Targets[res.Target] = alertEntry{
-				Status:         res.Status,
-				LastNotifiedAt: now.Unix(),
-			}
-			stateChanged = true
-		} else if !hadPrev || prev.Status != res.Status {
-			state.Targets[res.Target] = alertEntry{
-				Status:         res.Status,
-				LastNotifiedAt: prev.LastNotifiedAt,
-			}
-			stateChanged = true
+			})
 		}
 	}
 
 	for k := range state.Targets {
 		if _, active := activeSet[k]; !active {
 			delete(state.Targets, k)
-			stateChanged = true
+			coreStateChanged = true
 		}
 	}
 
-	if stateChanged {
-		encoded, err := json.Marshal(state)
-		if err == nil {
-			if err := client.PutKV(ctx, kvStateKey, string(encoded)); err != nil {
-				warnings = append(warnings, "kv 写入失败: "+redact.Sanitize(err.Error(), secrets...))
+	// Phase 1: Persist core state to KV first.
+	if coreStateChanged {
+		if err := persistAlertState(ctx, client, state); err != nil {
+			warnings = append(warnings, "kv 写入失败: "+redact.Sanitize(err.Error(), secrets...))
+		}
+	}
+
+	// Phase 2: Report monitor status strictly before notify:send.
+	monitorReported := false
+	if err := client.ReportMonitor(ctx, report); err != nil {
+		warnings = append(warnings, "monitors/report 失败: "+redact.Sanitize(err.Error(), secrets...))
+	} else {
+		monitorReported = true
+	}
+
+	// Phase 3: Send notifications last under an explicit bounded sub-context.
+	notificationsSent := 0
+	recoveriesSent := 0
+	postNotifyStateChanged := false
+
+	if len(pending) > 0 {
+		notifyCtx, notifyCancel, hasBudget := deriveNotifyContext(ctx)
+		if !hasBudget {
+			warnings = append(warnings, fmt.Sprintf("通知阶段剩余预算不足，已跳过 %d 条通知", len(pending)))
+		} else {
+			for idx, item := range pending {
+				if notifyCtx.Err() != nil {
+					warnings = append(warnings, fmt.Sprintf("通知阶段剩余预算耗尽，已跳过剩余 %d 条通知", len(pending)-idx))
+					break
+				}
+				if err := client.SendNotify(notifyCtx, item.msg); err != nil {
+					if item.isRecovery {
+						warnings = append(warnings, "恢复通知发送失败: "+redact.Sanitize(err.Error(), secrets...))
+					} else {
+						warnings = append(warnings, "告警通知发送失败: "+redact.Sanitize(err.Error(), secrets...))
+					}
+					continue
+				}
+				if item.isRecovery {
+					recoveriesSent++
+					delete(state.Targets, item.stateKey)
+					postNotifyStateChanged = true
+				} else {
+					notificationsSent++
+					state.Targets[item.stateKey] = alertEntry{
+						Status:         item.status,
+						LastNotifiedAt: now.Unix(),
+					}
+					postNotifyStateChanged = true
+				}
 			}
 		}
+		notifyCancel()
 	}
 
-	return notificationsSent, recoveriesSent, warnings
+	// Phase 4: Commit cooldown timestamps / recovery removals after successful notifications.
+	if postNotifyStateChanged {
+		if err := persistAlertState(ctx, client, state); err != nil {
+			warnings = append(warnings, "kv 通知状态更新失败: "+redact.Sanitize(err.Error(), secrets...))
+		}
+	}
+
+	return notificationsSent, recoveriesSent, monitorReported, warnings
 }
 
 func severityRank(status string) int {
