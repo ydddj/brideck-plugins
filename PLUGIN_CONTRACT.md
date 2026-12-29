@@ -176,3 +176,67 @@ Core 对 Token 做常量时间 SHA-256 比对并逐项校验 `granted_scopes`：
 
 > **硬性禁区**：`docker:prune_safe` 为 Tier 1 内建官方插件专用白名单 scope；任何外部隔离插件**严禁申请或依赖**该 scope，Core 将直接拒绝注册或鉴权。
 > **Dry-Run 纪律**：当 `dry_run: true` 时，插件可执行只读探测并产出完整 `RunResult`，但**严禁写入 KV、严禁发送通知**。
+
+---
+
+## 七、发布归档、`SHA256SUMS` 与 `catalog.json` v1 契约
+
+为了支持 BriDeck Core 对 Tier 2 外部隔离插件的离线/在线索引、完整性校验与安全解包安装，本仓统一采用 `scripts/package-catalog.sh` 生成标准化发布制品（默认覆盖 `linux/amd64` 与 `linux/arm64`）。
+
+### 7.1 二进制编译加固与归档安全约束
+
+1. **静态 stripped 编译**：每个插件二进制强制采用 `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"` 构建，确保无本地路径泄露、静态链接且已剥离符号表与 DWARF 调试信息。
+2. **归档命名**：`<id>_<version>_<os>_<arch>.tar.gz`（例如 `dns-resolver-watch_1.0.0_linux_amd64.tar.gz`）。
+3. **归档成员与权限白名单**：
+   - `plugin.json`（权限 `0644`）：由 `plugin.command.json` 生成，强制要求 `runtime: "command"`、`entrypoint: "bin/<id>"`、`default_enabled: false`；
+   - `bin/<id>`（权限 `0755`）：对应架构的加固静态二进制；
+   - `README.md`（权限 `0644`）：插件说明文档。
+4. **严格防路径穿越与链接攻击**：归档中仅允许普通文件（`REGTYPE`），**严禁**出现绝对路径（`/` 开头）、`..` 路径段、符号链接、硬链接或设备节点；打包脚本自动执行 `tar -tzf` 与成员元数据审计。
+
+### 7.2 `SHA256SUMS` 校验和文件
+
+`dist/SHA256SUMS` 按文件名升序收录全部 `.tar.gz` 归档的 64 位小写 SHA-256 摘要（`<sha256>  <filename>`），支持 `sha256sum -c SHA256SUMS` 一键核验，并与 `catalog.json` 中每个制品的 `sha256` 字段保持完全一致。
+
+### 7.3 `catalog.json` v1 Schema
+
+`dist/catalog.json` 面向 BriDeck Core 插件目录消费，结构固定如下：
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-30T00:45:00Z",
+  "plugins": [
+    {
+      "id": "dns-resolver-watch",
+      "name": "DNS 解析健康与延迟巡检",
+      "version": "1.0.0",
+      "api_version": 1,
+      "description": "定期巡检指定 DNS 解析器的域名解析可用性与响应延迟，支持分级告警、冷却去重与只读监控摘要上报",
+      "runtime": "command",
+      "capabilities": ["schedule", "readonly"],
+      "requested_scopes": ["kv:read", "kv:write", "notify:send", "monitors:report"],
+      "homepage": "https://github.com/ydddj/brideck-plugins/tree/main/plugins/dns-resolver-watch",
+      "artifacts": {
+        "linux/amd64": {
+          "url": "https://github.com/ydddj/brideck-plugins/releases/download/v1.0.0/dns-resolver-watch_1.0.0_linux_amd64.tar.gz",
+          "sha256": "<64-char-lowercase-hex>",
+          "size_bytes": 1234567
+        },
+        "linux/arm64": {
+          "url": "https://github.com/ydddj/brideck-plugins/releases/download/v1.0.0/dns-resolver-watch_1.0.0_linux_arm64.tar.gz",
+          "sha256": "<64-char-lowercase-hex>",
+          "size_bytes": 1234567
+        }
+      }
+    }
+  ]
+}
+```
+
+### 7.4 本地打包与核验命令
+
+```bash
+make vet && make test && make verify-json && make package
+# 核验完毕后清理 dist/ 保持工作区洁净
+make clean
+```

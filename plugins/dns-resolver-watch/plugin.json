@@ -1,0 +1,109 @@
+{
+  "id": "dns-resolver-watch",
+  "name": "DNS 解析健康与延迟巡检",
+  "version": "1.0.0",
+  "api_version": 1,
+  "description": "定期巡检指定 DNS 解析器的域名解析可用性与响应延迟，支持分级告警、冷却去重与只读监控摘要上报",
+  "runtime": "http",
+  "endpoint_url": "http://127.0.0.1:19181/run",
+  "capabilities": [
+    "schedule",
+    "readonly"
+  ],
+  "requested_scopes": [
+    "kv:read",
+    "kv:write",
+    "notify:send",
+    "monitors:report"
+  ],
+  "default_enabled": false,
+  "config_schema": [
+    {
+      "key": "resolvers",
+      "label": "DNS 解析器列表",
+      "type": "string",
+      "required": true,
+      "placeholder": "10.1.1.2, 10.1.1.2:53, [fd00::1]:53",
+      "help": "以逗号或换行分隔，支持 IP、IP:端口、[IPv6]:端口或主机名，禁止携带 userinfo 或非法格式"
+    },
+    {
+      "key": "domains",
+      "label": "待验证域名列表",
+      "type": "string",
+      "required": true,
+      "placeholder": "example.com, github.com",
+      "help": "以逗号或换行分隔待巡检的域名列表"
+    },
+    {
+      "key": "record_type",
+      "label": "查询记录类型",
+      "type": "select",
+      "default": "A",
+      "options": [
+        {
+          "value": "A",
+          "label": "A (IPv4)"
+        },
+        {
+          "value": "AAAA",
+          "label": "AAAA (IPv6)"
+        },
+        {
+          "value": "BOTH",
+          "label": "BOTH (IPv4 + IPv6)"
+        }
+      ],
+      "help": "选择探测 A、AAAA 或同时探测两类记录"
+    },
+    {
+      "key": "warn_latency_ms",
+      "label": "慢响应预警阈值（毫秒）",
+      "type": "number",
+      "default": 300,
+      "min": 10,
+      "max": 10000,
+      "help": "解析成功但耗时超过此阈值时判定为预警（warn）"
+    },
+    {
+      "key": "timeout_seconds",
+      "label": "单次解析超时（秒）",
+      "type": "number",
+      "default": 5,
+      "min": 1,
+      "max": 15,
+      "help": "每组解析器与域名查询的超时上限"
+    },
+    {
+      "key": "cooldown_minutes",
+      "label": "告警冷却时间（分钟）",
+      "type": "number",
+      "default": 30,
+      "min": 0,
+      "max": 10080,
+      "help": "同一解析目标同级别告警在冷却期内不重复推送；填 0 表示每次均推送"
+    },
+    {
+      "key": "notify_on_alert",
+      "label": "异常与恢复时推送通知",
+      "type": "bool",
+      "default": true,
+      "help": "发现解析失败、延迟超标或恢复正常时，经 BriDeck 门铃通道推送通知"
+    },
+    {
+      "key": "allow_private_resolvers",
+      "label": "允许探测私网/回环 DNS 解析器",
+      "type": "bool",
+      "default": false,
+      "help": "默认拦截 RFC1918 私网与回环地址以防 SSRF；开启后可探测内网 AGH/smartdns，但仍始终硬拦截 link-local 与云元数据地址"
+    },
+    {
+      "key": "plugin_token",
+      "label": "插件鉴权与回调令牌",
+      "type": "secret",
+      "default": "",
+      "required": false,
+      "placeholder": "留空表示未配置或保持原密文不变",
+      "help": "由 BriDeck Core 读取并按运行模式交接：http 模式注入 X-BriDeck-Plugin-Token 请求头，command 模式注入 BRIDECK_PLUGIN_TOKEN 环境变量"
+    }
+  ]
+}

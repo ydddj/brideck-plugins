@@ -1,0 +1,96 @@
+{
+  "id": "http-endpoint-probe",
+  "name": "HTTP/HTTPS 服务探活与状态监控",
+  "version": "1.0.0",
+  "api_version": 1,
+  "description": "定期对 HTTP/HTTPS 服务端点发起 GET 探活，校验响应状态码与耗时，支持受控重定向、SSRF 防护、告警冷却与只读监控摘要上报",
+  "runtime": "command",
+  "entrypoint": "bin/http-endpoint-probe",
+  "capabilities": [
+    "schedule",
+    "readonly"
+  ],
+  "requested_scopes": [
+    "kv:read",
+    "kv:write",
+    "notify:send",
+    "monitors:report"
+  ],
+  "default_enabled": false,
+  "config_schema": [
+    {
+      "key": "targets",
+      "label": "探活目标 URL 列表",
+      "type": "string",
+      "required": true,
+      "placeholder": "https://example.com/healthz, http://10.1.1.10:8080/ready",
+      "help": "以逗号或换行分隔的 HTTP/HTTPS URL 列表，严禁携带 userinfo 凭据；日志与摘要自动脱敏敏感查询参数"
+    },
+    {
+      "key": "expected_status",
+      "label": "期望 HTTP 状态码",
+      "type": "number",
+      "default": 200,
+      "min": 100,
+      "max": 599,
+      "help": "响应状态码与该值不一致时判定为异常（error）"
+    },
+    {
+      "key": "warn_latency_ms",
+      "label": "慢响应预警阈值（毫秒）",
+      "type": "number",
+      "default": 1500,
+      "min": 50,
+      "max": 15000,
+      "help": "状态码符合预期但请求耗时超过此值时判定为预警（warn）"
+    },
+    {
+      "key": "timeout_seconds",
+      "label": "单目标请求超时（秒）",
+      "type": "number",
+      "default": 8,
+      "min": 1,
+      "max": 15,
+      "help": "单个 HTTP/HTTPS 探活请求的超时上限"
+    },
+    {
+      "key": "follow_redirects",
+      "label": "允许跟随重定向（最多 3 跳）",
+      "type": "bool",
+      "default": false,
+      "help": "默认关闭；开启后最多跟随 3 次重定向，且每跳强制复核协议与 SSRF 边界"
+    },
+    {
+      "key": "cooldown_minutes",
+      "label": "告警冷却时间（分钟）",
+      "type": "number",
+      "default": 30,
+      "min": 0,
+      "max": 10080,
+      "help": "同一目标同级别告警在冷却期内不重复推送；填 0 表示每次均推送"
+    },
+    {
+      "key": "notify_on_alert",
+      "label": "异常与恢复时推送通知",
+      "type": "bool",
+      "default": true,
+      "help": "发现状态码异常、探活失败、慢响应或恢复正常时，经 BriDeck 门铃通道推送通知"
+    },
+    {
+      "key": "allow_private_targets",
+      "label": "允许探测私网/回环目标",
+      "type": "bool",
+      "default": false,
+      "help": "默认拦截 RFC1918 私网与回环地址以防 SSRF；开启后可探测内网反代，但仍始终硬拦截 link-local 与云元数据地址"
+    },
+    {
+      "key": "plugin_token",
+      "label": "插件鉴权与回调令牌",
+      "type": "secret",
+      "default": "",
+      "required": false,
+      "placeholder": "留空表示未配置或保持原密文不变",
+      "help": "由 BriDeck Core 读取并按运行模式交接：http 模式注入 X-BriDeck-Plugin-Token 请求头，command 模式注入 BRIDECK_PLUGIN_TOKEN 环境变量"
+    }
+  ]
+}
