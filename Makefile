@@ -1,7 +1,7 @@
 .PHONY: vet test verify-json package build clean
 
 DIST_DIR ?= dist
-PLUGINS := cert-expiry-watch dns-resolver-watch http-endpoint-probe
+PLUGINS := cert-expiry-watch dns-resolver-watch http-endpoint-probe pve-nag-guard
 ARCHES ?= linux/amd64,linux/arm64
 CATALOG_BASE_URL ?= https://github.com/ydddj/brideck-plugins/releases/download/v1.0.0
 
@@ -22,7 +22,8 @@ import json, re
 
 id_re = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$$")
 valid_types = {"string", "secret", "bool", "number", "select"}
-plugins = ["cert-expiry-watch", "dns-resolver-watch", "http-endpoint-probe"]
+valid_formats = {"credential_ref", "pure_http_url_list"}
+plugins = ["cert-expiry-watch", "dns-resolver-watch", "http-endpoint-probe", "pve-nag-guard"]
 
 for pid in plugins:
     http_path = f"plugins/{pid}/plugin.json"
@@ -47,16 +48,25 @@ for pid in plugins:
             assert ep == f"bin/{pid}", f"invalid entrypoint {ep} in {path}"
         schema_by_key = {f["key"]: f for f in data["config_schema"]}
         assert schema_by_key.get("plugin_token", {}).get("type") == "secret", f"missing secret plugin_token in {path}"
+        has_credential_ref = False
         for field in data["config_schema"]:
             assert field["type"] in valid_types, f"invalid field type {field} in {path}"
+            if "format" in field:
+                assert field["format"] in valid_formats, f"invalid field format {field['format']} in {path}"
+                if field["format"] == "credential_ref":
+                    assert field["type"] == "string", f"credential_ref field must use type=string in {path}"
+                    has_credential_ref = True
             if field["type"] == "select":
                 opts = field.get("options", [])
                 assert len(opts) >= 1, f"select field missing options in {path}"
+        if has_credential_ref:
+            assert "credentials:read" in data.get("requested_scopes", []), f"credential_ref requires credentials:read scope in {path}"
         print(f"OK: {path} (id={data['id']}, runtime={data['runtime']}, fields={len(data['config_schema'])})")
 
     # Verify manifest parity between http and command definitions
     h, c = loaded[http_path], loaded[cmd_path]
     assert h["runtime"] == "http" and c["runtime"] == "command", f"unexpected runtimes for {pid}"
+    assert h.get("requires_confirm", False) == c.get("requires_confirm", False), f"requires_confirm parity mismatch for {pid}"
     for key in ("id", "name", "version", "api_version", "description", "capabilities", "requested_scopes", "config_schema"):
         assert h[key] == c[key], f"manifest parity mismatch on {key} for {pid}"
 endef

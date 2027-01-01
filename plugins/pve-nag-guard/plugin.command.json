@@ -1,0 +1,116 @@
+{
+  "id": "pve-nag-guard",
+  "name": "PVE / PBS 去订阅弹窗与自动维护",
+  "version": "1.0.0",
+  "api_version": 1,
+  "description": "通过 BriDeck M19 统一凭据库以受控 SSH 连接 Proxmox VE / Backup Server 节点，安全检测、幂等去除或从自动备份还原 WebUI 订阅弹窗，支持 TOFU/显式指纹防 MITM、apt 升级自愈与监控告警",
+  "runtime": "command",
+  "entrypoint": "bin/pve-nag-guard",
+  "capabilities": [
+    "schedule",
+    "action"
+  ],
+  "requested_scopes": [
+    "credentials:read",
+    "kv:read",
+    "kv:write",
+    "notify:send",
+    "monitors:report"
+  ],
+  "default_enabled": false,
+  "requires_confirm": true,
+  "config_schema": [
+    {
+      "key": "credential_id",
+      "label": "SSH 凭据（M19 凭据库）",
+      "type": "string",
+      "format": "credential_ref",
+      "required": true,
+      "placeholder": "cred_0123456789abcdef",
+      "help": "选择 BriDeck M19 凭据库中已授权本插件的 ssh_key 或 ssh_password 凭据（ID 形如 cred_<16位十六进制>）"
+    },
+    {
+      "key": "targets",
+      "label": "目标节点列表（可选）",
+      "type": "string",
+      "required": false,
+      "placeholder": "10.1.1.10, pve2.lan:2222",
+      "help": "逗号或换行分隔，仅允许 host 或 host:port（含 [::1]:22），最多 16 个目标，严禁 userinfo 或路径；留空时自动使用所选凭据的 target_hint"
+    },
+    {
+      "key": "mode",
+      "label": "执行模式",
+      "type": "select",
+      "default": "patch",
+      "options": [
+        {
+          "value": "patch",
+          "label": "检测并自动去弹窗（patch）"
+        },
+        {
+          "value": "check_only",
+          "label": "仅巡检告警不修改文件（check_only）"
+        },
+        {
+          "value": "restore",
+          "label": "从自动备份还原原文件（restore）"
+        }
+      ],
+      "help": "patch 会在首次或 apt 升级后自动备份原文件并幂等去除订阅弹窗；check_only 仅只读检测；restore 从 .brideck.bak 还原"
+    },
+    {
+      "key": "reload_proxy",
+      "label": "变更后重载代理服务",
+      "type": "bool",
+      "default": true,
+      "help": "补丁写入或还原后自动执行 systemctl reload-or-restart pveproxy / proxmox-backup-proxy（幂等跳过或 dry_run 时不重启）"
+    },
+    {
+      "key": "known_host_fingerprints",
+      "label": "SSH 主机公钥指纹白名单（可选）",
+      "type": "string",
+      "required": false,
+      "placeholder": "10.1.1.10:22=SHA256:xxxx, pve2.lan=SHA256:yyyy",
+      "help": "逗号或换行分隔，支持 host:port=SHA256:... 或 host=SHA256:...；命中时进行常量时间强校验"
+    },
+    {
+      "key": "tofu_trust_on_first_use",
+      "label": "启用首次信任（TOFU）防 MITM",
+      "type": "bool",
+      "default": true,
+      "help": "未提供显式指纹时首次连接锁定公钥 SHA256 指纹至插件 KV，后续强制比对，指纹变化立即拒绝连接并告警（关闭且无白名单时拒绝连接）"
+    },
+    {
+      "key": "timeout_seconds",
+      "label": "单目标 SSH 超时（秒）",
+      "type": "number",
+      "default": 8,
+      "min": 2,
+      "max": 15,
+      "help": "单个节点 SSH 握手与文件操作超时上限"
+    },
+    {
+      "key": "cooldown_minutes",
+      "label": "同状态告警冷却时间（分钟）",
+      "type": "number",
+      "default": 60,
+      "min": 0,
+      "max": 10080,
+      "help": "同目标同故障状态在该时间内不重复发送告警，0 表示每次均发送"
+    },
+    {
+      "key": "notify_on_change",
+      "label": "变更与异常时发送通知",
+      "type": "bool",
+      "default": true,
+      "help": "执行去弹窗修复/还原，或检测到未补丁、主机指纹变更、连接异常时经 BriDeck 门铃通道推送通知"
+    },
+    {
+      "key": "plugin_token",
+      "label": "插件回调/鉴权令牌",
+      "type": "secret",
+      "required": false,
+      "help": "Core 令牌交接字段：http 模式注入 X-BriDeck-Plugin-Token，command 模式注入 BRIDECK_PLUGIN_TOKEN"
+    }
+  ]
+}
