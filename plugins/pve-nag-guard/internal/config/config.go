@@ -16,7 +16,7 @@ import (
 
 const (
 	MaxTargets      = 16
-	DefaultMode     = ModePatch
+	DefaultMode     = ModeCheckOnly
 	DefaultTimeout  = 8
 	MinTimeout      = 2
 	MaxTimeout      = 15
@@ -188,7 +188,10 @@ func ResolveTargets(targets []Target, defaultPort int) []ResolvedTarget {
 		if t.HasExplicitPort && t.Port > 0 {
 			p = t.Port
 		}
-		host := strings.ToLower(t.Host)
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(t.Host), "."))
+		if addrIP, err := netip.ParseAddr(host); err == nil {
+			host = addrIP.Unmap().String()
+		}
 		addr := net.JoinHostPort(host, strconv.Itoa(p))
 		if _, dup := seen[addr]; dup {
 			continue

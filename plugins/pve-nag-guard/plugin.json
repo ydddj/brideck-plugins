@@ -41,7 +41,7 @@
       "key": "mode",
       "label": "执行模式",
       "type": "select",
-      "default": "patch",
+      "default": "check_only",
       "options": [
         {
           "value": "patch",

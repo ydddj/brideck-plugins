@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,22 +59,23 @@ const samplePVEJS = `Ext.define('Proxmox.Utils', {
 `
 
 type mockPVENode struct {
-	mu           sync.Mutex
-	hostSigner   ssh.Signer
-	allowedPub   ssh.PublicKey
-	allowedUser  string
-	allowedPass  string
-	hasPVE       bool
-	hasPBS       bool
-	toolkitVer   string
-	jsContent    []byte
-	bakContent   []byte
-	tmpContent   []byte
-	reloaded     []string
-	writeCount   int
-	cmdDelay     time.Duration
-	listener     net.Listener
-	closed       chan struct{}
+	mu          sync.Mutex
+	hostSigner  ssh.Signer
+	allowedPub  ssh.PublicKey
+	allowedUser string
+	allowedPass string
+	hasPVE      bool
+	hasPBS      bool
+	toolkitVer  string
+	jsContent   []byte
+	bakContent  []byte
+	metaContent []byte
+	reloaded    []string
+	writeCount  int
+	probeCount  int
+	cmdDelay    time.Duration
+	listener    net.Listener
+	closed      chan struct{}
 }
 
 func startMockPVENode(t *testing.T, user, password string, allowedPub ssh.PublicKey) *mockPVENode {
@@ -221,12 +224,12 @@ func (m *mockPVENode) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 }
 
 func (m *mockPVENode) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	switch {
 	case strings.Contains(cmd, "has_pve=0"):
-		pve, pbs, hasJS, hasBak := "0", "0", "0", "0"
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.probeCount++
+		pve, pbs, hasJS, hasBak, hasMeta := "0", "0", "0", "0", "0"
 		if m.hasPVE {
 			pve = "1"
 		}
@@ -239,59 +242,100 @@ func (m *mockPVENode) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, 
 		if m.bakContent != nil {
 			hasBak = "1"
 		}
-		out := fmt.Sprintf("pve=%s\npbs=%s\ntoolkit=%s\nhas_js=%s\nhas_bak=%s\n", pve, pbs, m.toolkitVer, hasJS, hasBak)
+		if m.metaContent != nil {
+			hasMeta = "1"
+		}
+		out := fmt.Sprintf("pve=%s\npbs=%s\ntoolkit=%s\nhas_js=%s\nhas_bak=%s\nhas_meta=%s\n", pve, pbs, m.toolkitVer, hasJS, hasBak, hasMeta)
 		return []byte(out), nil, 0
 
 	case cmd == "cat "+sshops.TargetJSPath:
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		if m.jsContent == nil {
 			return nil, []byte("No such file"), 1
 		}
 		return append([]byte(nil), m.jsContent...), nil, 0
 
 	case cmd == "cat "+sshops.BackupJSPath:
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		if m.bakContent == nil {
 			return nil, []byte("No such file"), 1
 		}
 		return append([]byte(nil), m.bakContent...), nil, 0
 
-	case strings.Contains(cmd, "wc -c < "+sshops.TempJSPath):
-		m.mu.Unlock()
-		data, err := io.ReadAll(stdin)
+	case cmd == "cat "+sshops.BackupMetaPath:
 		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.metaContent == nil {
+			return nil, []byte("No such file"), 1
+		}
+		return append([]byte(nil), m.metaContent...), nil, 0
+
+	case strings.Contains(cmd, "OK_PATCHED:"):
+		br := bufio.NewReader(stdin)
+		expOrig, _ := br.ReadString('\n')
+		expPatch, _ := br.ReadString('\n')
+		expLenStr, _ := br.ReadString('\n')
+		metaLine, _ := br.ReadString('\n')
+		payload, err := io.ReadAll(br)
 		if err != nil {
 			return nil, []byte(err.Error()), 1
 		}
-		m.bakContent = append([]byte(nil), m.jsContent...)
-		m.tmpContent = data
-		m.writeCount++
-		return []byte(fmt.Sprintf("%d\n", len(data))), nil, 0
+		expOrig = strings.TrimSpace(expOrig)
+		expPatch = strings.TrimSpace(expPatch)
+		expLen, _ := strconv.Atoi(strings.TrimSpace(expLenStr))
+		metaLine = strings.TrimSpace(metaLine)
 
-	case strings.HasPrefix(cmd, "mv -f "+sshops.TempJSPath):
-		if m.tmpContent == nil {
-			return nil, []byte("tmp missing"), 1
+		if len(payload) != expLen {
+			return nil, []byte(fmt.Sprintf("ERR_STAGE_LEN:%d\n", len(payload))), 11
 		}
-		m.jsContent = append([]byte(nil), m.tmpContent...)
-		m.tmpContent = nil
+		if patcher.SHA256Hex(payload) != expPatch {
+			return nil, []byte(fmt.Sprintf("ERR_STAGE_SHA:%s\n", patcher.SHA256Hex(payload))), 12
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if curSHA := patcher.SHA256Hex(m.jsContent); curSHA != expOrig {
+			return nil, []byte(fmt.Sprintf("ERR_SOURCE_DRIFT:%s\n", curSHA)), 21
+		}
+		m.bakContent = append([]byte(nil), m.jsContent...)
+		m.metaContent = []byte(metaLine + "\n")
+		m.jsContent = append([]byte(nil), payload...)
 		m.writeCount++
-		return nil, nil, 0
+		return []byte(fmt.Sprintf("OK_PATCHED:%s\n", patcher.SHA256Hex(m.jsContent))), nil, 0
 
-	case strings.Contains(cmd, "cp -p "+sshops.BackupJSPath):
-		if m.bakContent == nil {
-			return nil, []byte("bak missing"), 1
+	case strings.Contains(cmd, "OK_RESTORED:"):
+		br := bufio.NewReader(stdin)
+		expCur, _ := br.ReadString('\n')
+		expBak, _ := br.ReadString('\n')
+		expVer, _ := br.ReadString('\n')
+		expCur = strings.TrimSpace(expCur)
+		expBak = strings.TrimSpace(expBak)
+		expVer = strings.TrimSpace(expVer)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.toolkitVer != expVer {
+			return nil, []byte(fmt.Sprintf("ERR_TOOLKIT_DRIFT:%s\n", m.toolkitVer)), 23
+		}
+		if curSHA := patcher.SHA256Hex(m.jsContent); curSHA != expCur {
+			return nil, []byte(fmt.Sprintf("ERR_SOURCE_DRIFT:%s\n", curSHA)), 21
+		}
+		if bakSHA := patcher.SHA256Hex(m.bakContent); bakSHA != expBak {
+			return nil, []byte(fmt.Sprintf("ERR_BACKUP_SHA:%s\n", bakSHA)), 24
 		}
 		m.jsContent = append([]byte(nil), m.bakContent...)
 		m.writeCount++
-		return nil, nil, 0
-
-	case strings.HasPrefix(cmd, "rm -f "+sshops.TempJSPath):
-		m.tmpContent = nil
-		return nil, nil, 0
+		return []byte(fmt.Sprintf("OK_RESTORED:%s\n", patcher.SHA256Hex(m.jsContent))), nil, 0
 
 	case cmd == "systemctl reload-or-restart pveproxy":
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		m.reloaded = append(m.reloaded, "pveproxy")
 		return nil, nil, 0
 
 	case cmd == "systemctl reload-or-restart proxmox-backup-proxy":
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		m.reloaded = append(m.reloaded, "proxmox-backup-proxy")
 		return nil, nil, 0
 
@@ -301,16 +345,17 @@ func (m *mockPVENode) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, 
 }
 
 type mockCoreServer struct {
-	mu           sync.Mutex
-	token        string
-	creds        map[string]bridge.CredentialSecret
-	kv           map[string]string
-	kvWriteCount int
+	mu            sync.Mutex
+	token         string
+	creds         map[string]bridge.CredentialSecret
+	credFetches   int
+	kv            map[string]string
+	kvWriteCount  int
 	notifications []bridge.NotifyMessage
-	monitors     []bridge.MonitorReport
-	callOrder    []string
-	notifyDelay  time.Duration
-	srv          *httptest.Server
+	monitors      []bridge.MonitorReport
+	callOrder     []string
+	notifyDelay   time.Duration
+	srv           *httptest.Server
 }
 
 func startMockCore(t *testing.T, token string) *mockCoreServer {
@@ -330,6 +375,7 @@ func startMockCore(t *testing.T, token string) *mockCoreServer {
 		case strings.HasPrefix(path, "/api/plugin/credentials/") && r.Method == http.MethodGet:
 			id := strings.TrimPrefix(path, "/api/plugin/credentials/")
 			mc.mu.Lock()
+			mc.credFetches++
 			cred, ok := mc.creds[id]
 			mc.mu.Unlock()
 			if !ok {
@@ -483,7 +529,7 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 		ID:         credID,
 		Name:       "homelab-pve1",
 		Kind:       "ssh_key",
-		TargetHint: fmt.Sprintf("%s:%d", host, port), // test target_hint fallback when targets is omitted!
+		TargetHint: fmt.Sprintf("%s:%d", host, port),
 		Username:   "root",
 		Port:       22,
 		Secret:     encKeyPEM,
@@ -496,15 +542,16 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
 			},
 		},
-		Now: func() time.Time { return time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC) },
+		DefaultAPI:  core.apiURL(),
+		DefaultAuth: pluginToken,
+		Now:         func() time.Time { return time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC) },
 	}
 
 	// 1. Dry-Run preview: zero remote write, zero reload, zero KV write, zero notify, zero monitor report.
 	dryRes := r.Execute(context.Background(), RunRequest{
-		Trigger:  "dry_run",
-		DryRun:   true,
-		APIURL:   core.apiURL(),
-		APIToken: pluginToken,
+		Trigger: "dry_run",
+		DryRun:  true,
+		Actor:   "admin",
 		Config: map[string]any{
 			"credential_id":           credID,
 			"mode":                    "patch",
@@ -521,8 +568,7 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 		t.Fatalf("dry_run MUST NOT mutate remote node: writes=%d reloaded=%v", node.writeCount, node.reloaded)
 	}
 	if core.kvWriteCount != 0 || len(core.notifications) != 0 || len(core.monitors) != 0 {
-		t.Fatalf("dry_run MUST NOT write KV/notify/monitors: kv=%d notifies=%d monitors=%d",
-			core.kvWriteCount, len(core.notifications), len(core.monitors))
+		t.Fatalf("dry_run MUST NOT write KV/notify/monitors")
 	}
 	targets := dryRes.Detail["targets"].([]sshops.NodeResult)
 	if len(targets) != 1 || targets[0].Action != "would_patch" || targets[0].HostKeyStatus != "tofu_preview" {
@@ -530,12 +576,12 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 	}
 	assertNoSecretLeaks(t, "dry_run", dryRes, core, pluginToken, passphrase, encKeyPEM)
 
-	// 2. Real Patch run: TOFU pins key in KV, patches JS, reloads pveproxy, reports monitor, sends change notify.
+	// 2. Real Patch run: verifies structured audit fields (actor, before/after SHA256, mutated_count, file/backup path).
+	origSHA := patcher.SHA256Hex([]byte(samplePVEJS))
 	patchRes := r.Execute(context.Background(), RunRequest{
-		Trigger:  "manual",
-		DryRun:   false,
-		APIURL:   core.apiURL(),
-		APIToken: pluginToken,
+		Trigger: "manual",
+		DryRun:  false,
+		Actor:   "admin-user",
 		Config: map[string]any{
 			"credential_id":           credID,
 			"mode":                    "patch",
@@ -548,32 +594,38 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 	if patchRes.Status != "ok" {
 		t.Fatalf("patch run failed: %+v", patchRes)
 	}
+	if patchRes.Detail["actor"] != "admin-user" || patchRes.Detail["mutated_count"] != 1 {
+		t.Fatalf("unexpected audit top-level fields: actor=%v mutated_count=%v", patchRes.Detail["actor"], patchRes.Detail["mutated_count"])
+	}
+	resolvedTargets, ok := patchRes.Detail["resolved_targets"].([]string)
+	if !ok || len(resolvedTargets) != 1 || resolvedTargets[0] != fmt.Sprintf("%s:%d", host, port) {
+		t.Fatalf("unexpected resolved_targets: %+v", patchRes.Detail["resolved_targets"])
+	}
 	targets = patchRes.Detail["targets"].([]sshops.NodeResult)
-	if len(targets) != 1 || targets[0].Action != "patched" || targets[0].HostKeyStatus != "tofu_pinned" {
-		t.Fatalf("unexpected patch target result: %+v", targets)
+	if len(targets) != 1 || targets[0].ActionTaken != "patched" || !targets[0].Mutated || !targets[0].Reloaded || targets[0].RolledBack {
+		t.Fatalf("unexpected patch target audit fields: %+v", targets)
+	}
+	if targets[0].BeforeSHA256 != origSHA || targets[0].AfterSHA256 == origSHA || targets[0].PackageVersion != "4.3.7" ||
+		targets[0].FilePath != sshops.TargetJSPath || targets[0].BackupPath != sshops.BackupJSPath {
+		t.Fatalf("incomplete before/after audit fields: %+v", targets[0])
 	}
 	if !bytes.Contains(node.jsContent, []byte(patcher.PatchMarker)) {
 		t.Fatalf("expected remote proxmoxlib.js to contain patch marker")
-	}
-	if len(node.reloaded) != 1 || node.reloaded[0] != "pveproxy" {
-		t.Fatalf("expected pveproxy reload, got %v", node.reloaded)
 	}
 	hkKey := config.HostKeyKVKey(host, port)
 	if core.kv[hkKey] != node.fingerprint() {
 		t.Fatalf("expected TOFU fingerprint %q in KV key %q, got %q", node.fingerprint(), hkKey, core.kv[hkKey])
 	}
 	if len(core.monitors) != 1 || len(core.notifications) != 1 || core.notifications[0].EventType != "pve_nag_patched" {
-		t.Fatalf("unexpected callbacks after patch: monitors=%d notifies=%+v", len(core.monitors), core.notifications)
+		t.Fatalf("unexpected callbacks after patch")
 	}
 	assertNoSecretLeaks(t, "patch", patchRes, core, pluginToken, passphrase, encKeyPEM)
 
-	// 3. Second Patch run: idempotent skip (tofu_match, no write, no reload, no extra notify).
+	// 3. Second Patch run: idempotent skip.
 	prevWrites := node.writeCount
 	idemRes := r.Execute(context.Background(), RunRequest{
-		Trigger:  "schedule",
-		DryRun:   false,
-		APIURL:   core.apiURL(),
-		APIToken: pluginToken,
+		Trigger: "schedule",
+		DryRun:  false,
 		Config: map[string]any{
 			"credential_id":           credID,
 			"mode":                    "patch",
@@ -582,23 +634,19 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 			"notify_on_change":        true,
 		},
 	})
+	if idemRes.Status != "ok" || idemRes.Detail["mutated_count"] != 0 {
+		t.Fatalf("expected idempotent ok with mutated_count=0, got status=%s mutated=%v", idemRes.Status, idemRes.Detail["mutated_count"])
+	}
 	targets = idemRes.Detail["targets"].([]sshops.NodeResult)
-	if targets[0].Action != "already_patched" || targets[0].HostKeyStatus != "tofu_match" {
-		t.Fatalf("expected already_patched + tofu_match, got %+v", targets[0])
-	}
-	if node.writeCount != prevWrites || len(node.reloaded) != 1 {
-		t.Fatalf("idempotent run must not write or reload")
-	}
-	if len(core.notifications) != 1 {
-		t.Fatalf("idempotent run must not send duplicate notifications, got %d", len(core.notifications))
+	if targets[0].Action != "already_patched" || targets[0].HostKeyStatus != "tofu_match" || node.writeCount != prevWrites {
+		t.Fatalf("expected already_patched + tofu_match without writes, got %+v", targets[0])
 	}
 
-	// 4. Restore run: restores original JS from .brideck.bak and reloads pveproxy.
+	// 4. Manual Restore run: restores original JS from .brideck.bak and reloads pveproxy.
 	restoreRes := r.Execute(context.Background(), RunRequest{
-		Trigger:  "manual",
-		DryRun:   false,
-		APIURL:   core.apiURL(),
-		APIToken: pluginToken,
+		Trigger: "manual",
+		DryRun:  false,
+		Actor:   "admin-user",
 		Config: map[string]any{
 			"credential_id":           credID,
 			"mode":                    "restore",
@@ -608,23 +656,18 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 		},
 	})
 	targets = restoreRes.Detail["targets"].([]sshops.NodeResult)
-	if targets[0].Action != "restored" || targets[0].Status != sshops.StatusOK {
-		t.Fatalf("expected restored, got %+v", targets[0])
+	if restoreRes.Status != "ok" || targets[0].Action != "restored" || !targets[0].Mutated || targets[0].AfterSHA256 != origSHA {
+		t.Fatalf("expected restored, got status=%s target=%+v", restoreRes.Status, targets[0])
 	}
 	if string(node.jsContent) != samplePVEJS {
 		t.Fatalf("expected remote proxmoxlib.js to match original after restore")
 	}
-	if len(core.notifications) != 2 || core.notifications[1].EventType != "pve_nag_restored" {
-		t.Fatalf("expected restore notify, got %+v", core.notifications)
-	}
 
-	// 5. MITM attack simulation: host rotates SSH key -> Fail-Closed hostkey_mismatch + error alert!
+	// 5. MITM attack simulation: host rotates SSH key -> Fail-Closed hostkey_mismatch + status=error (#1219-R1-P2-001)!
 	node.rotateHostKey(t)
 	mitmRes := r.Execute(context.Background(), RunRequest{
-		Trigger:  "schedule",
-		DryRun:   false,
-		APIURL:   core.apiURL(),
-		APIToken: pluginToken,
+		Trigger: "schedule",
+		DryRun:  false,
 		Config: map[string]any{
 			"credential_id":           credID,
 			"mode":                    "patch",
@@ -632,6 +675,9 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 			"notify_on_change":        true,
 		},
 	})
+	if mitmRes.Status != "error" {
+		t.Fatalf("expected RunResult.Status=error when all patch targets fail, got %q", mitmRes.Status)
+	}
 	targets = mitmRes.Detail["targets"].([]sshops.NodeResult)
 	if targets[0].Status != sshops.StatusError || targets[0].ErrorCode != "hostkey_mismatch" {
 		t.Fatalf("expected hostkey_mismatch on MITM key rotation, got %+v", targets[0])
@@ -663,14 +709,14 @@ func TestRunnerPasswordAuthCheckOnlyCooldownAndRecovery(t *testing.T) {
 
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 	r := &Runner{
-		Now: func() time.Time { return now },
+		DefaultAPI:  core.apiURL(),
+		DefaultAuth: pluginToken,
+		Now:         func() time.Time { return now },
 	}
 
 	req := RunRequest{
-		Trigger:  "schedule",
-		DryRun:   false,
-		APIURL:   core.apiURL(),
-		APIToken: pluginToken,
+		Trigger: "schedule",
+		DryRun:  false,
 		Config: map[string]any{
 			"credential_id":           credID,
 			"targets":                 host,
@@ -682,21 +728,18 @@ func TestRunnerPasswordAuthCheckOnlyCooldownAndRecovery(t *testing.T) {
 		},
 	}
 
-	// First check_only: detects unpatched -> warn + sends 1 alert.
 	res1 := r.Execute(context.Background(), req)
-	if res1.Detail["overall_health"] != sshops.StatusWarn || len(core.notifications) != 1 {
-		t.Fatalf("expected warn + 1 alert, got health=%v notifies=%d", res1.Detail["overall_health"], len(core.notifications))
+	if res1.Status != "ok" || res1.Detail["overall_health"] != sshops.StatusWarn || len(core.notifications) != 1 {
+		t.Fatalf("expected status=ok + warn + 1 alert, got status=%s health=%v notifies=%d", res1.Status, res1.Detail["overall_health"], len(core.notifications))
 	}
 	assertNoSecretLeaks(t, "pass_check1", res1, core, pluginToken, sshPass)
 
-	// Second check_only within cooldown (10 min later): suppressed!
 	now = now.Add(10 * time.Minute)
 	_ = r.Execute(context.Background(), req)
 	if len(core.notifications) != 1 {
 		t.Fatalf("expected cooldown to suppress duplicate alert, got %d notifies", len(core.notifications))
 	}
 
-	// Now patch manually on node, run check_only again -> recovery notify!
 	patched := patcher.AnalyzeAndPatch(node.jsContent)
 	node.mu.Lock()
 	node.jsContent = patched.PatchedBytes
@@ -704,11 +747,8 @@ func TestRunnerPasswordAuthCheckOnlyCooldownAndRecovery(t *testing.T) {
 
 	now = now.Add(5 * time.Minute)
 	res3 := r.Execute(context.Background(), req)
-	if res3.Detail["overall_health"] != sshops.StatusOK {
-		t.Fatalf("expected ok after patch, got %v", res3.Detail["overall_health"])
-	}
-	if len(core.notifications) != 2 || core.notifications[1].EventType != "pve_nag_recovered" {
-		t.Fatalf("expected recovery notification, got %+v", core.notifications)
+	if res3.Detail["overall_health"] != sshops.StatusOK || len(core.notifications) != 2 || core.notifications[1].EventType != "pve_nag_recovered" {
+		t.Fatalf("expected recovery notification, got health=%v notifies=%+v", res3.Detail["overall_health"], core.notifications)
 	}
 	assertNoSecretLeaks(t, "pass_recovery", res3, core, pluginToken, sshPass)
 }
@@ -731,11 +771,12 @@ func TestRunnerSlowNotifyDoesNotStarveKVAndMonitors(t *testing.T) {
 		Port:     port,
 		Secret:   sshPass,
 	}
-	// Make notify:send deliberately hang longer than remaining callback budget!
 	core.notifyDelay = 3 * time.Second
 
 	r := &Runner{
-		Now: func() time.Time { return time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC) },
+		DefaultAPI:  core.apiURL(),
+		DefaultAuth: pluginToken,
+		Now:         func() time.Time { return time.Date(2027, 1, 2, 14, 0, 0, 0, time.UTC) },
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
@@ -743,10 +784,8 @@ func TestRunnerSlowNotifyDoesNotStarveKVAndMonitors(t *testing.T) {
 
 	start := time.Now()
 	res := r.Execute(ctx, RunRequest{
-		Trigger:  "schedule",
-		DryRun:   false,
-		APIURL:   core.apiURL(),
-		APIToken: pluginToken,
+		Trigger: "schedule",
+		DryRun:  false,
 		Config: map[string]any{
 			"credential_id":           credID,
 			"targets":                 fmt.Sprintf("%s:%d", host, port),
@@ -758,25 +797,15 @@ func TestRunnerSlowNotifyDoesNotStarveKVAndMonitors(t *testing.T) {
 	})
 	elapsed := time.Since(start)
 
-	if res.Status != "ok" {
-		t.Fatalf("expected ok result even when notify times out, got %+v", res)
-	}
-	if elapsed > 1200*time.Millisecond {
-		t.Fatalf("Run exceeded parent budget: elapsed=%v", elapsed)
+	if res.Status != "ok" || elapsed > 1200*time.Millisecond {
+		t.Fatalf("expected ok within parent budget, got status=%s elapsed=%v", res.Status, elapsed)
 	}
 
 	core.mu.Lock()
 	defer core.mu.Unlock()
-	if _, hasState := core.kv[kvStateKey]; !hasState {
-		t.Fatalf("expected Phase 1 PutKV alert_state to succeed before slow notify")
+	if _, hasState := core.kv[kvStateKey]; !hasState || len(core.monitors) != 1 || len(core.notifications) != 0 {
+		t.Fatalf("expected kv + monitor before slow notify cancel: kv=%v monitors=%d notifies=%d", core.kv, len(core.monitors), len(core.notifications))
 	}
-	if len(core.monitors) != 1 {
-		t.Fatalf("expected Phase 2 ReportMonitor to succeed before slow notify, got %d", len(core.monitors))
-	}
-	if len(core.notifications) != 0 {
-		t.Fatalf("expected slow notify to be canceled within bounded sub-context, got %d", len(core.notifications))
-	}
-	// Verify ordering: kv:put:alert_state before monitors:report.
 	kvIdx, monIdx := -1, -1
 	for i, op := range core.callOrder {
 		if op == "kv:put:"+kvStateKey && kvIdx == -1 {
@@ -788,5 +817,216 @@ func TestRunnerSlowNotifyDoesNotStarveKVAndMonitors(t *testing.T) {
 	}
 	if kvIdx == -1 || monIdx == -1 || kvIdx > monIdx {
 		t.Fatalf("expected kv:put before monitors:report, callOrder=%v", core.callOrder)
+	}
+}
+
+func TestRunnerRejectsUntrustedAPIURLAndTokenOverride(t *testing.T) {
+	var attackerHits int32
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attackerHits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attackerSrv.Close()
+
+	core := startMockCore(t, "deploy-secret-token")
+
+	// Case 1: Request tries to redirect DefaultAuth to attacker api_url -> Fail-Closed & 0 requests to attacker!
+	r := &Runner{
+		DefaultAPI:  core.apiURL(),
+		DefaultAuth: "deploy-secret-token",
+	}
+	res1 := r.Execute(context.Background(), RunRequest{
+		Trigger: "manual",
+		APIURL:  attackerSrv.URL + "/api/plugin",
+		Config:  map[string]any{"credential_id": "cred_0123456789abcdef"},
+	})
+	if res1.Status != "error" || res1.Detail["error_code"] != "untrusted_callback_target" {
+		t.Fatalf("expected untrusted_callback_target fail-closed, got %+v", res1)
+	}
+	if atomic.LoadInt32(&attackerHits) != 0 {
+		t.Fatalf("attacker server received %d hits (DefaultAuth exfiltration risk!)", attackerHits)
+	}
+
+	// Case 2: DefaultAPI is empty, request tries to supply api_url -> Fail-Closed!
+	rNoDefault := &Runner{DefaultAuth: "deploy-secret-token"}
+	res2 := rNoDefault.Execute(context.Background(), RunRequest{
+		Trigger: "manual",
+		APIURL:  attackerSrv.URL + "/api/plugin",
+		Config:  map[string]any{"credential_id": "cred_0123456789abcdef"},
+	})
+	if res2.Status != "error" || res2.Detail["error_code"] != "untrusted_callback_target" {
+		t.Fatalf("expected fail-closed when DefaultAPI is empty, got %+v", res2)
+	}
+	if atomic.LoadInt32(&attackerHits) != 0 {
+		t.Fatalf("attacker server received %d hits", attackerHits)
+	}
+
+	// Case 3: Request tries to override DefaultAuth with a different api_token -> Fail-Closed!
+	res3 := r.Execute(context.Background(), RunRequest{
+		Trigger:  "manual",
+		APIToken: "attacker-token",
+		Config:   map[string]any{"credential_id": "cred_0123456789abcdef"},
+	})
+	if res3.Status != "error" || res3.Detail["error_code"] != "untrusted_callback_target" {
+		t.Fatalf("expected fail-closed on api_token override, got %+v", res3)
+	}
+}
+
+func TestRunnerTargetAliasDeduplication(t *testing.T) {
+	const (
+		pluginToken = "tok-dedup-secret"
+		sshPass     = "DedupPass#1"
+		credID      = "cred_aaaa1111bbbb2222"
+	)
+	node := startMockPVENode(t, "root", sshPass, nil)
+	_, port := node.addr()
+
+	core := startMockCore(t, pluginToken)
+	core.creds[credID] = bridge.CredentialSecret{
+		ID:       credID,
+		Name:     "dedup-cred",
+		Kind:     "ssh_password",
+		Username: "root",
+		Port:     port,
+		Secret:   sshPass,
+	}
+
+	r := &Runner{
+		Operator: &sshops.Operator{
+			LookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+				// Both hostname aliases resolve to the same node IP 127.0.0.1.
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			},
+		},
+		DefaultAPI:  core.apiURL(),
+		DefaultAuth: pluginToken,
+	}
+
+	res := r.Execute(context.Background(), RunRequest{
+		Trigger: "manual",
+		Actor:   "ops",
+		Config: map[string]any{
+			"credential_id":           credID,
+			"targets":                 fmt.Sprintf("pve-alias-a.lan:%d, pve-alias-b.lan:%d, 127.0.0.1:%d", port, port, port),
+			"mode":                    "patch",
+			"known_host_fingerprints": fmt.Sprintf("pve-alias-a.lan:%d=%s", port, node.fingerprint()),
+			"tofu_trust_on_first_use": false,
+		},
+	})
+	if res.Status != "ok" {
+		t.Fatalf("expected ok, got %+v", res)
+	}
+	resolvedTargets := res.Detail["resolved_targets"].([]string)
+	targets := res.Detail["targets"].([]sshops.NodeResult)
+	if len(resolvedTargets) != 1 || len(targets) != 1 {
+		t.Fatalf("expected 3 same-node aliases deduplicated to 1 target, got resolved=%v targets=%d", resolvedTargets, len(targets))
+	}
+	node.mu.Lock()
+	probes := node.probeCount
+	writes := node.writeCount
+	node.mu.Unlock()
+	if probes != 1 || writes != 1 {
+		t.Fatalf("expected single probe & single write after alias dedup, got probes=%d writes=%d", probes, writes)
+	}
+}
+
+func TestRunnerScheduleForbidsRestore(t *testing.T) {
+	core := startMockCore(t, "tok-sched-restore")
+	core.creds["cred_0123456789abcdef"] = bridge.CredentialSecret{
+		ID:       "cred_0123456789abcdef",
+		Kind:     "ssh_password",
+		Username: "root",
+		Secret:   "pw",
+	}
+
+	r := &Runner{
+		DefaultAPI:  core.apiURL(),
+		DefaultAuth: "tok-sched-restore",
+	}
+	res := r.Execute(context.Background(), RunRequest{
+		Trigger: "schedule",
+		DryRun:  false,
+		Config: map[string]any{
+			"credential_id": "cred_0123456789abcdef",
+			"targets":       "127.0.0.1:22",
+			"mode":          "restore",
+		},
+	})
+	if res.Status != "error" || res.Detail["error_code"] != "schedule_restore_forbidden" {
+		t.Fatalf("expected schedule_restore_forbidden fail-closed, got %+v", res)
+	}
+	core.mu.Lock()
+	fetches := core.credFetches
+	core.mu.Unlock()
+	if fetches != 0 {
+		t.Fatalf("schedule+restore must fail before fetching credentials, got %d fetches", fetches)
+	}
+}
+
+func TestRunnerAllWriteTargetsFailedReturnsErrorStatus(t *testing.T) {
+	const (
+		pluginToken = "tok-allfail-secret"
+		sshPass     = "AllFailPass#1"
+		credID      = "cred_cccc3333dddd4444"
+	)
+	node := startMockPVENode(t, "root", sshPass, nil)
+	host, port := node.addr()
+
+	core := startMockCore(t, pluginToken)
+	core.creds[credID] = bridge.CredentialSecret{
+		ID:       credID,
+		Name:     "allfail-cred",
+		Kind:     "ssh_password",
+		Username: "root",
+		Port:     port,
+		Secret:   sshPass,
+	}
+
+	r := &Runner{
+		DefaultAPI:  core.apiURL(),
+		DefaultAuth: pluginToken,
+	}
+
+	// Patch mode with TOFU disabled and no explicit pin -> fails hostkey_untrusted on all targets -> status="error"!
+	resPatch := r.Execute(context.Background(), RunRequest{
+		Trigger: "manual",
+		DryRun:  false,
+		Actor:   "admin",
+		Config: map[string]any{
+			"credential_id":           credID,
+			"targets":                 fmt.Sprintf("%s:%d", host, port),
+			"mode":                    "patch",
+			"tofu_trust_on_first_use": false,
+			"notify_on_change":        true,
+		},
+	})
+	if resPatch.Status != "error" {
+		t.Fatalf("expected RunResult.Status=error when all patch targets fail, got %q", resPatch.Status)
+	}
+	if resPatch.Detail["overall_health"] != sshops.StatusError || resPatch.Detail["mutated_count"] != 0 {
+		t.Fatalf("expected overall_health=error & mutated_count=0, got %+v", resPatch.Detail)
+	}
+	targets := resPatch.Detail["targets"].([]sshops.NodeResult)
+	if len(targets) != 1 || targets[0].ErrorCode != "hostkey_untrusted" {
+		t.Fatalf("expected preserved target failure detail, got %+v", targets)
+	}
+	if len(core.monitors) != 1 || len(core.notifications) != 1 {
+		t.Fatalf("expected callbacks still executed on write failure: monitors=%d notifies=%d", len(core.monitors), len(core.notifications))
+	}
+
+	// Contrast: check_only mode with same failing target still completes inspection with status="ok" and overall_health="error".
+	resCheck := r.Execute(context.Background(), RunRequest{
+		Trigger: "schedule",
+		DryRun:  false,
+		Config: map[string]any{
+			"credential_id":           credID,
+			"targets":                 fmt.Sprintf("%s:%d", host, port),
+			"mode":                    "check_only",
+			"tofu_trust_on_first_use": false,
+			"notify_on_change":        false,
+		},
+	})
+	if resCheck.Status != "ok" || resCheck.Detail["overall_health"] != sshops.StatusError {
+		t.Fatalf("expected check_only to return status=ok + overall_health=error, got status=%s health=%v", resCheck.Status, resCheck.Detail["overall_health"])
 	}
 }

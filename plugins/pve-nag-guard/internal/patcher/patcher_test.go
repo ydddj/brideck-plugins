@@ -182,3 +182,46 @@ func TestAnalyzeAndPatchFailClosedOnUnknownOrMalformedFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupMetaVersionBindingAndValidatePatched(t *testing.T) {
+	orig := []byte(pve8Sample)
+	res := AnalyzeAndPatch(orig)
+	if res.Status != StatusUnpatched {
+		t.Fatalf("expected unpatched, got %+v", res)
+	}
+	if err := ValidatePatched(res.PatchedBytes, res.PatchedSHA256); err != nil {
+		t.Fatalf("ValidatePatched failed on valid patched output: %v", err)
+	}
+	if err := ValidatePatched(orig, res.OriginalSHA256); err == nil {
+		t.Fatalf("ValidatePatched must reject unpatched content")
+	}
+	if err := ValidatePatched(res.PatchedBytes, res.OriginalSHA256); err == nil {
+		t.Fatalf("ValidatePatched must reject SHA-256 mismatch")
+	}
+
+	metaJSON, err := MarshalBackupMeta(BackupMeta{
+		PackageVersion: "4.3.7",
+		OriginalSHA256: res.OriginalSHA256,
+		PatchedSHA256:  res.PatchedSHA256,
+		UpdatedAt:      "2027-01-02T05:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("MarshalBackupMeta: %v", err)
+	}
+
+	if _, err := ParseAndValidateBackupMeta([]byte(metaJSON), "4.3.7", orig); err != nil {
+		t.Fatalf("expected matching version & digest to succeed, got %v", err)
+	}
+	if _, err := ParseAndValidateBackupMeta([]byte(metaJSON), "4.3.8", orig); err == nil {
+		t.Fatalf("expected version mismatch to fail-closed")
+	}
+	if _, err := ParseAndValidateBackupMeta([]byte(metaJSON), "", orig); err == nil {
+		t.Fatalf("expected empty installed version to fail-closed")
+	}
+	if _, err := ParseAndValidateBackupMeta([]byte(metaJSON), "4.3.7", append([]byte("// mutated\n"), orig...)); err == nil {
+		t.Fatalf("expected backup SHA-256 mismatch to fail-closed")
+	}
+	if _, err := ParseAndValidateBackupMeta([]byte(""), "4.3.7", orig); err == nil {
+		t.Fatalf("expected empty metadata to fail-closed")
+	}
+}

@@ -22,6 +22,18 @@ func TestRunVersionAndInvalidMode(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("expected exit code 2 for invalid mode, got %d", code)
 	}
+
+	// #1219-R1-001: http Sidecar mode must refuse to start when inbound token is empty.
+	t.Setenv("PVE_NAG_GUARD_TOKEN", "")
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--mode", "http", "--listen", "127.0.0.1:0"}, strings.NewReader(""), &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code when http mode has no inbound auth token")
+	}
+	if !strings.Contains(stderr.String(), "PVE_NAG_GUARD_TOKEN") {
+		t.Fatalf("expected clear error mentioning token requirement, got %q", stderr.String())
+	}
 }
 
 func TestRunCommandInvalidConfigAndNoSecretLeak(t *testing.T) {

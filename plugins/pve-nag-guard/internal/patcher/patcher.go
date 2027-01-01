@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -223,6 +226,96 @@ func AnalyzeAndPatch(raw []byte) Result {
 		PatchedSHA256:  SHA256Hex(patched),
 		PatchedBytes:   patched,
 	}
+}
+
+var hex64Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// BackupMeta is stored atomically alongside proxmoxlib.js.brideck.bak so restore
+// can strictly bind the backup to the installed proxmox-widget-toolkit version.
+type BackupMeta struct {
+	PackageVersion string `json:"package_version"`
+	OriginalSHA256 string `json:"original_sha256"`
+	PatchedSHA256  string `json:"patched_sha256"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+// MarshalBackupMeta encodes BackupMeta as a compact single-line JSON string (safe for stdin framing).
+func MarshalBackupMeta(meta BackupMeta) (string, error) {
+	meta.PackageVersion = strings.TrimSpace(meta.PackageVersion)
+	meta.OriginalSHA256 = strings.ToLower(strings.TrimSpace(meta.OriginalSHA256))
+	meta.PatchedSHA256 = strings.ToLower(strings.TrimSpace(meta.PatchedSHA256))
+	if meta.PackageVersion == "" || strings.ContainsAny(meta.PackageVersion, "\r\n") {
+		return "", errors.New("invalid package_version for backup metadata")
+	}
+	if !hex64Re.MatchString(meta.OriginalSHA256) || !hex64Re.MatchString(meta.PatchedSHA256) {
+		return "", errors.New("invalid sha256 digest in backup metadata")
+	}
+	if strings.TrimSpace(meta.UpdatedAt) == "" {
+		meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ParseAndValidateBackupMeta validates backup companion metadata against the current
+// proxmox-widget-toolkit package version and the backup file bytes (fail-closed).
+func ParseAndValidateBackupMeta(metaRaw []byte, currentPkgVersion string, backupBytes []byte) (BackupMeta, error) {
+	if len(bytes.TrimSpace(metaRaw)) == 0 {
+		return BackupMeta{}, errors.New("backup metadata file is empty")
+	}
+	var meta BackupMeta
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		return BackupMeta{}, fmt.Errorf("backup metadata JSON is invalid: %w", err)
+	}
+	meta.PackageVersion = strings.TrimSpace(meta.PackageVersion)
+	meta.OriginalSHA256 = strings.ToLower(strings.TrimSpace(meta.OriginalSHA256))
+	currentPkgVersion = strings.TrimSpace(currentPkgVersion)
+
+	if meta.PackageVersion == "" {
+		return BackupMeta{}, errors.New("backup metadata missing package_version")
+	}
+	if !hex64Re.MatchString(meta.OriginalSHA256) {
+		return BackupMeta{}, errors.New("backup metadata has invalid original_sha256")
+	}
+	if currentPkgVersion == "" {
+		return BackupMeta{}, errors.New("current proxmox-widget-toolkit version is unknown; refusing unsafe restore")
+	}
+	if meta.PackageVersion != currentPkgVersion {
+		return BackupMeta{}, fmt.Errorf("backup package_version %q does not match installed proxmox-widget-toolkit %q; refusing restore", meta.PackageVersion, currentPkgVersion)
+	}
+	if err := ValidateBackup(backupBytes); err != nil {
+		return BackupMeta{}, err
+	}
+	gotBackupSHA := SHA256Hex(backupBytes)
+	if gotBackupSHA != meta.OriginalSHA256 {
+		return BackupMeta{}, fmt.Errorf("backup SHA-256 mismatch (metadata=%s, file=%s); refusing restore", meta.OriginalSHA256, gotBackupSHA)
+	}
+	return meta, nil
+}
+
+// ValidatePatched verifies post-write read-back matches both expected SHA-256 and patched JS structure.
+func ValidatePatched(raw []byte, expectedSHA256 string) error {
+	if len(raw) == 0 {
+		return errors.New("read-back proxmoxlib.js is empty")
+	}
+	if len(raw) > MaxFileBytes {
+		return errors.New("read-back proxmoxlib.js exceeds 2 MiB safety cap")
+	}
+	gotSHA := SHA256Hex(raw)
+	if gotSHA != strings.ToLower(strings.TrimSpace(expectedSHA256)) {
+		return fmt.Errorf("read-back SHA-256 mismatch (expected %s, got %s)", expectedSHA256, gotSHA)
+	}
+	if !bytes.Contains(raw, []byte(PatchMarker)) {
+		return errors.New("read-back proxmoxlib.js missing patch marker")
+	}
+	analysis := AnalyzeAndPatch(raw)
+	if analysis.Status != StatusAlreadyPatched {
+		return fmt.Errorf("read-back proxmoxlib.js structural check failed (status=%s)", analysis.Status)
+	}
+	return nil
 }
 
 // ValidateBackup ensures a .brideck.bak file is non-empty, within size limits,

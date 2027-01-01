@@ -93,6 +93,29 @@ func ValidateCredentialID(id string) error {
 	return nil
 }
 
+// CanonicalBaseURL validates and normalizes a BriDeck Core callback base URL.
+func CanonicalBaseURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("BRIDECK_PLUGIN_API URL is empty")
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.New("invalid BRIDECK_PLUGIN_API URL")
+	}
+	if u.User != nil {
+		return "", errors.New("BRIDECK_PLUGIN_API must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("BRIDECK_PLUGIN_API must not contain query or fragment")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return u.String(), nil
+}
+
 // NewHTTPClient creates a callback client. Returns nil if baseURL or token is empty.
 func NewHTTPClient(baseURL, token string) (*HTTPClient, error) {
 	baseURL = strings.TrimSpace(baseURL)
@@ -100,15 +123,12 @@ func NewHTTPClient(baseURL, token string) (*HTTPClient, error) {
 	if baseURL == "" || token == "" {
 		return nil, nil
 	}
-	u, err := url.Parse(baseURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, errors.New("invalid BRIDECK_PLUGIN_API URL")
-	}
-	if u.User != nil {
-		return nil, errors.New("BRIDECK_PLUGIN_API must not contain userinfo")
+	canonURL, err := CanonicalBaseURL(baseURL)
+	if err != nil {
+		return nil, err
 	}
 	return &HTTPClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
+		baseURL: canonURL,
 		token:   token,
 		client: &http.Client{
 			Timeout: DefaultTimeout,

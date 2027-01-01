@@ -64,12 +64,25 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.Token != "" {
-		got := r.Header.Get(HeaderToken)
-		if subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"status": "error", "summary": "unauthorized"})
-			return
-		}
+	expectedToken := strings.TrimSpace(s.Token)
+	if expectedToken == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status":  "error",
+			"summary": "sidecar inbound auth token is not configured (fail-closed)",
+		})
+		return
+	}
+	got := r.Header.Get(HeaderToken)
+	if subtle.ConstantTimeCompare([]byte(got), []byte(expectedToken)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"status": "error", "summary": "unauthorized"})
+		return
+	}
+	if s.Runner == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status":  "error",
+			"summary": "sidecar runner is not initialized",
+		})
+		return
 	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, MaxBodyBytes+1))

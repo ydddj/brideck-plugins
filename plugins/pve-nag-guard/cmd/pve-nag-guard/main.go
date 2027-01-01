@@ -60,6 +60,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if authToken == "" {
 			authToken = strings.TrimSpace(os.Getenv("PVE_NAG_GUARD_TOKEN"))
 		}
+		if authToken == "" {
+			fmt.Fprintln(stderr, "http mode requires a non-empty inbound auth token via --token or PVE_NAG_GUARD_TOKEN (fail-closed)")
+			return 2
+		}
 		return runHTTP(r, *listen, authToken, stderr)
 	default:
 		fmt.Fprintf(stderr, "unsupported mode %q (expected command or http)\n", *mode)

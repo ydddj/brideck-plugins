@@ -16,7 +16,8 @@
 3. **纯 Go 内存 JS 精准补丁引擎（抗 apt 升级自愈、幂等、可逆、零 shell 注入）**：
    - 目标文件路径代码硬编码白名单：`/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js`（零用户输入拼接进远端命令）；
    - 读取原文到插件 Go 内存（上限 2 MiB），校验 `checked_command`、`gettext('No valid subscription')` 锚点及配对 `else { ... orig_cmd() ... }` 分支；已含幂等标记 `/* brideck:pve-nag-guard */` 或已被外部去除时幂等跳过；无法匹配预期结构时 **Fail-Closed** 返回 `pattern_unmatched`，绝不盲改破坏 WebUI；
-   - 写入阶段采用「先原子备份 `.brideck.bak` -> stdin 管道写 `.brideck.tmp` -> 字节数与权限核对 -> 原子 `mv` 替换 -> 回读 SHA-256 与标记校验」流程，并在 `reload_proxy: true` 时平滑重载检测到的 `pveproxy` / `proxmox-backup-proxy`。
+   - 写入阶段采用「`flock` 节点级串行锁 -> 持锁复核原文件 SHA-256 防 `apt upgrade` 并发漂移 -> `mktemp` 唯一临时文件原子备份 `.brideck.bak` 与伴生版本元数据 `.brideck.meta` -> 原子 `mv` 替换 -> 回读 SHA-256 与结构校验（失败自动持锁回滚原文件）」流程，并在 `reload_proxy: true` 时平滑重载检测到的 `pveproxy` / `proxmox-backup-proxy`；
+   - `restore` 模式严格校验 `.brideck.meta` 中的 `package_version` 与当前已安装 `proxmox-widget-toolkit` 版本完全一致，版本不匹配或元数据缺失立即 Fail-Closed 拒绝还原；定时触发（`trigger=schedule`）严禁执行 `restore` 模式。
 4. **严格 `dry_run` 零副作用与 SSRF 防线**：
    - `dry_run: true` 仅执行只读探测与补丁预演判定，**严禁修改远端文件、严禁重启服务、严禁写入 KV（含 TOFU 键）、严禁发送通知**；
    - 支持 RFC1918 私网与内网域名（典型 Homelab PVE/PBS 部署），无条件硬拦截 `0.0.0.0`/`::`、链路本地（`169.254.0.0/16`、`fe80::/10`）、云元数据地址（`169.254.169.254`、`169.254.170.2`、`100.100.100.200`、`fd00:ec2::254`）、广播与组播地址。
@@ -29,7 +30,7 @@
 | :--- | :--- | :--- | :--- |
 | `credential_id` | `string` (`format: credential_ref`) | 必填 | BriDeck M19 凭据 ID（`cred_<16hex>`，须为 `ssh_key` 或 `ssh_password` 且已授权本插件） |
 | `targets` | `string` | 空 | 逗号/换行分隔的 `host` 或 `host:port`（含 `[::1]:22`），上限 16 个；留空时自动回退使用凭据 `target_hint` |
-| `mode` | `select` | `patch` | `patch`（检测并自动去弹窗）/ `check_only`（仅巡检告警不写远端）/ `restore`（从 `.brideck.bak` 还原） |
+| `mode` | `select` | `check_only` | `check_only`（默认，仅巡检告警不写远端）/ `patch`（检测并自动去弹窗）/ `restore`（从 `.brideck.bak` 还原，仅限手动二次确认触发，严禁 `schedule` 定时执行） |
 | `reload_proxy` | `bool` | `true` | 补丁写入或还原后自动执行 `systemctl reload-or-restart pveproxy` / `proxmox-backup-proxy` |
 | `known_host_fingerprints` | `string` | 空 | 可选显式指纹白名单（`host:port=SHA256:...` 或 `host=SHA256:...`，逗号/换行分隔） |
 | `tofu_trust_on_first_use` | `bool` | `true` | 无显式指纹时首次信任并锁定公钥 SHA256 指纹到插件 KV，后续强校验防 MITM |
@@ -53,9 +54,14 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/pve-nag-guard ./cmd/pve
 ### 2. HTTP Sidecar 常驻模式
 
 ```bash
-./bin/pve-nag-guard --mode http --listen 127.0.0.1:19183 --token "<shared-token>"
+BRIDECK_PLUGIN_API="http://127.0.0.1:8080/api/plugin" \
+BRIDECK_PLUGIN_TOKEN="<core-scoped-token>" \
+PVE_NAG_GUARD_TOKEN="<inbound-shared-token>" \
+  ./bin/pve-nag-guard --mode http --listen 127.0.0.1:19183
 ```
 
+- **强制入站鉴权（Fail-Closed）**：必须通过 `--token` 或环境变量 `PVE_NAG_GUARD_TOKEN` 配置非空入站共享令牌；令牌缺失时进程拒绝启动（直接调用 `/run` 返回 `503 Service Unavailable`），令牌不匹配返回 `401 Unauthorized`。
+- **可信出站回调绑定（Fail-Closed）**：出站 Core 回调严格绑定部署注入的 `BRIDECK_PLUGIN_API` 与 `BRIDECK_PLUGIN_TOKEN`，严禁 HTTP 请求体中的 `api_url` / `api_token` 覆盖部署级回调目标或将部署级令牌外发至未授权端点。
 - 健康检查：`GET http://127.0.0.1:19183/healthz`
 - 执行入口：`POST http://127.0.0.1:19183/run`（请求头携带 `X-BriDeck-Plugin-Token`）
 

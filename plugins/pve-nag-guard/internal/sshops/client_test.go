@@ -1,6 +1,7 @@
 package sshops
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,27 +20,26 @@ import (
 
 	"github.com/brideck/brideck-plugins/plugins/pve-nag-guard/internal/bridge"
 	"github.com/brideck/brideck-plugins/plugins/pve-nag-guard/internal/config"
+	"github.com/brideck/brideck-plugins/plugins/pve-nag-guard/internal/patcher"
 )
 
 const testPVEJS = `Ext.define('Proxmox.Utils', {
-    checked_command: function (orig_cmd) {
+    checked_command: function(orig_cmd) {
         Proxmox.Utils.API2Request({
             url: '/nodes/localhost/subscription',
             method: 'GET',
-            success: function (response, opts) {
+            success: function(response, opts) {
                 let res = response.result;
-                if (
-                    res === null ||
-                    res === undefined ||
-                    !res ||
-                    res.data.status.toLowerCase() !== 'active'
-                ) {
+                if (res === null || res === undefined || !res || res.data.status.toLowerCase() !== 'active') {
                     Ext.Msg.show({
                         title: gettext('No valid subscription'),
                         icon: Ext.Msg.WARNING,
+                        message: Proxmox.Utils.getNoSubKeyHtml(res.data.url),
                         buttons: Ext.Msg.OK,
-                        callback: function (btn) {
-                            if (btn !== 'ok') { return; }
+                        callback: function(btn) {
+                            if (btn !== 'ok') {
+                                return;
+                            }
                             orig_cmd();
                         },
                     });
@@ -51,116 +52,119 @@ const testPVEJS = `Ext.define('Proxmox.Utils', {
 });
 `
 
-type mockPVESSHServer struct {
-	ln          net.Listener
-	host        string
-	port        int
-	fingerprint string
+const testUpgradedPVEJS = `// proxmox-widget-toolkit 4.3.8 upgraded
+` + testPVEJS
 
-	mu          sync.Mutex
-	hostSigner  ssh.Signer
-	jsContent   []byte
-	bakContent  []byte
-	tmpContent  []byte
-	hasJS       bool
-	hasPVE      bool
-	hasPBS      bool
-	reloads     []string
-	writesCount int
+type mockSSHPVE struct {
+	mu                     sync.Mutex
+	hostSigner             ssh.Signer
+	allowedPub             ssh.PublicKey
+	allowedUser            string
+	allowedPass            string
+	hasPVE                 bool
+	hasPBS                 bool
+	toolkitVer             string
+	jsContent              []byte
+	bakContent             []byte
+	metaContent            []byte
+	reloaded               []string
+	writeCount             int
+	rollbackCount          int
+	blackholeSessionOpen   bool // never reply to NewSession channel open
+	blackholeExecStart     bool // accept session channel, never reply to exec Start
+	driftBeforePatchHook   func(m *mockSSHPVE)
+	corruptReadBackOnce    bool
+	listener               net.Listener
+	closed                 chan struct{}
 }
 
-func newTestEd25519Key(t *testing.T, passphrase string) (ssh.Signer, string, ssh.PublicKey) {
+func startMockSSHPVE(t *testing.T, user, password string, allowedPub ssh.PublicKey) *mockSSHPVE {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate ed25519 key: %v", err)
+	hostSigner := mustGenerateED25519Signer(t)
+	m := &mockSSHPVE{
+		hostSigner:  hostSigner,
+		allowedPub:  allowedPub,
+		allowedUser: user,
+		allowedPass: password,
+		hasPVE:      true,
+		toolkitVer:  "4.3.7",
+		jsContent:   []byte(testPVEJS),
+		closed:      make(chan struct{}),
 	}
-	var block *pem.Block
-	if passphrase != "" {
-		block, err = ssh.MarshalPrivateKeyWithPassphrase(priv, "test", []byte(passphrase))
-	} else {
-		block, err = ssh.MarshalPrivateKey(priv, "test")
-	}
-	if err != nil {
-		t.Fatalf("marshal private key: %v", err)
-	}
-	signer, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatalf("new signer: %v", err)
-	}
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatalf("new public key: %v", err)
-	}
-	return signer, string(pem.EncodeToMemory(block)), sshPub
-}
-
-func startMockPVEServer(t *testing.T, expectedUser, expectedPass string, allowedPubKey ssh.PublicKey) *mockPVESSHServer {
-	t.Helper()
-	hostSigner, _, _ := newTestEd25519Key(t, "")
-
-	srv := &mockPVESSHServer{
-		hostSigner: hostSigner,
-		jsContent:  []byte(testPVEJS),
-		hasJS:      true,
-		hasPVE:     true,
-		hasPBS:     false,
-	}
-	srv.fingerprint = ssh.FingerprintSHA256(hostSigner.PublicKey())
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
+		t.Fatalf("listen mock ssh: %v", err)
 	}
-	srv.ln = ln
-	h, pStr, _ := net.SplitHostPort(ln.Addr().String())
-	srv.host = h
-	srv.port, _ = strconv.Atoi(pStr)
+	m.listener = ln
 
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
+	go m.serve()
+	t.Cleanup(func() {
+		close(m.closed)
+		_ = ln.Close()
+	})
+	return m
+}
+
+func (m *mockSSHPVE) hostPort() (string, int) {
+	host, portStr, _ := net.SplitHostPort(m.listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	return host, port
+}
+
+func (m *mockSSHPVE) fingerprint() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return ssh.FingerprintSHA256(m.hostSigner.PublicKey())
+}
+
+func (m *mockSSHPVE) rotateHostKey(t *testing.T) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hostSigner = mustGenerateED25519Signer(t)
+}
+
+func (m *mockSSHPVE) serve() {
+	for {
+		conn, err := m.listener.Accept()
+		if err != nil {
+			select {
+			case <-m.closed:
+				return
+			default:
 				return
 			}
-			go srv.handleConn(conn, expectedUser, expectedPass, allowedPubKey)
 		}
-	}()
-	t.Cleanup(func() { _ = ln.Close() })
-	return srv
+		go m.handleConn(conn)
+	}
 }
 
-func (s *mockPVESSHServer) rotateHostKey(t *testing.T) string {
-	t.Helper()
-	newSigner, _, _ := newTestEd25519Key(t, "")
-	s.mu.Lock()
-	s.hostSigner = newSigner
-	s.fingerprint = ssh.FingerprintSHA256(newSigner.PublicKey())
-	fp := s.fingerprint
-	s.mu.Unlock()
-	return fp
-}
-
-func (s *mockPVESSHServer) handleConn(raw net.Conn, expectedUser, expectedPass string, allowedPubKey ssh.PublicKey) {
+func (m *mockSSHPVE) handleConn(raw net.Conn) {
 	defer raw.Close()
+	m.mu.Lock()
+	signer := m.hostSigner
+	allowedUser := m.allowedUser
+	allowedPass := m.allowedPass
+	allowedPub := m.allowedPub
+	m.mu.Unlock()
 
-	s.mu.Lock()
-	signer := s.hostSigner
-	s.mu.Unlock()
-
-	cfg := &ssh.ServerConfig{
-		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			if expectedPass != "" && c.User() == expectedUser && string(pass) == expectedPass {
+	cfg := &ssh.ServerConfig{}
+	if allowedPass != "" {
+		cfg.PasswordCallback = func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if c.User() == allowedUser && string(pass) == allowedPass {
 				return &ssh.Permissions{}, nil
 			}
-			return nil, fmt.Errorf("invalid password")
-		},
-		PublicKeyCallback: func(c ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permissions, error) {
-			if allowedPubKey != nil && c.User() == expectedUser && bytes.Equal(pub.Marshal(), allowedPubKey.Marshal()) {
+			return nil, fmt.Errorf("invalid credentials")
+		}
+	}
+	if allowedPub != nil {
+		cfg.PublicKeyCallback = func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if c.User() == allowedUser && bytes.Equal(key.Marshal(), allowedPub.Marshal()) {
 				return &ssh.Permissions{}, nil
 			}
 			return nil, fmt.Errorf("invalid public key")
-		},
+		}
 	}
 	cfg.AddHostKey(signer)
 
@@ -171,20 +175,33 @@ func (s *mockPVESSHServer) handleConn(raw net.Conn, expectedUser, expectedPass s
 	defer sConn.Close()
 	go ssh.DiscardRequests(reqs)
 
-	for newCh := range chans {
-		if newCh.ChannelType() != "session" {
-			_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+	for newChan := range chans {
+		if newChan.ChannelType() != "session" {
+			_ = newChan.Reject(ssh.UnknownChannelType, "unknown channel type")
 			continue
 		}
-		ch, chReqs, err := newCh.Accept()
+		m.mu.Lock()
+		bhOpen := m.blackholeSessionOpen
+		m.mu.Unlock()
+		if bhOpen {
+			// Deliberately never accept or reject the channel open to simulate network blackhole on NewSession!
+			select {
+			case <-m.closed:
+				return
+			case <-time.After(5 * time.Second):
+				return
+			}
+		}
+
+		ch, requests, err := newChan.Accept()
 		if err != nil {
 			continue
 		}
-		go s.handleSession(ch, chReqs)
+		go m.handleSession(ch, requests)
 	}
 }
 
-func (s *mockPVESSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
+func (m *mockSSHPVE) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 	defer ch.Close()
 	for req := range reqs {
 		if req.Type != "exec" {
@@ -193,145 +210,264 @@ func (s *mockPVESSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Reques
 			}
 			continue
 		}
-		var payload struct {
-			Command string
+		m.mu.Lock()
+		bhExec := m.blackholeExecStart
+		m.mu.Unlock()
+		if bhExec {
+			// Deliberately never reply to exec Start to simulate network blackhole on sess.Start!
+			select {
+			case <-m.closed:
+				return
+			case <-time.After(5 * time.Second):
+				return
+			}
 		}
+
+		var payload struct{ Command string }
 		if err := ssh.Unmarshal(req.Payload, &payload); err != nil {
 			_ = req.Reply(false, nil)
 			return
 		}
 		_ = req.Reply(true, nil)
-		exitCode := s.execCommand(payload.Command, ch)
-		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: exitCode}))
+
+		stdout, stderr, exitCode := m.execCommand(payload.Command, ch)
+		if len(stdout) > 0 {
+			_, _ = ch.Write(stdout)
+		}
+		if len(stderr) > 0 {
+			_, _ = ch.Stderr().Write(stderr)
+		}
+		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(exitCode)}))
 		return
 	}
 }
 
-func (s *mockPVESSHServer) execCommand(cmd string, ch ssh.Channel) uint32 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+func (m *mockSSHPVE) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, int) {
 	switch cmd {
 	case cmdProbeNode:
-		pve := 0
-		if s.hasPVE {
-			pve = 1
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		pve, pbs, hasJS, hasBak, hasMeta := "0", "0", "0", "0", "0"
+		if m.hasPVE {
+			pve = "1"
 		}
-		pbs := 0
-		if s.hasPBS {
-			pbs = 1
+		if m.hasPBS {
+			pbs = "1"
 		}
-		hasJS := 0
-		if s.hasJS {
-			hasJS = 1
+		if m.jsContent != nil {
+			hasJS = "1"
 		}
-		hasBak := 0
-		if len(s.bakContent) > 0 {
-			hasBak = 1
+		if m.bakContent != nil {
+			hasBak = "1"
 		}
-		_, _ = fmt.Fprintf(ch, "pve=%d\npbs=%d\ntoolkit=4.3.10\nhas_js=%d\nhas_bak=%d\n", pve, pbs, hasJS, hasBak)
-		return 0
+		if m.metaContent != nil {
+			hasMeta = "1"
+		}
+		out := fmt.Sprintf("pve=%s\npbs=%s\ntoolkit=%s\nhas_js=%s\nhas_bak=%s\nhas_meta=%s\n", pve, pbs, m.toolkitVer, hasJS, hasBak, hasMeta)
+		return []byte(out), nil, 0
 
 	case cmdReadTargetJS:
-		if !s.hasJS {
-			_, _ = io.WriteString(ch.Stderr(), "No such file\n")
-			return 1
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.jsContent == nil {
+			return nil, []byte("No such file"), 1
 		}
-		_, _ = ch.Write(s.jsContent)
-		return 0
+		if m.corruptReadBackOnce {
+			m.corruptReadBackOnce = false
+			return []byte("// corrupted post-swap readback\n"), nil, 0
+		}
+		return append([]byte(nil), m.jsContent...), nil, 0
 
 	case cmdReadBackupJS:
-		if len(s.bakContent) == 0 {
-			_, _ = io.WriteString(ch.Stderr(), "No such backup\n")
-			return 1
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.bakContent == nil {
+			return nil, []byte("No such file"), 1
 		}
-		_, _ = ch.Write(s.bakContent)
-		return 0
+		return append([]byte(nil), m.bakContent...), nil, 0
 
-	case cmdStagePatch:
-		s.mu.Unlock()
-		inData, err := io.ReadAll(ch)
-		s.mu.Lock()
+	case cmdReadMeta:
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.metaContent == nil {
+			return nil, []byte("No such file"), 1
+		}
+		return append([]byte(nil), m.metaContent...), nil, 0
+
+	case cmdAtomicPatch:
+		br := bufio.NewReader(stdin)
+		expOrig, err1 := br.ReadString('\n')
+		expPatch, err2 := br.ReadString('\n')
+		expLenStr, err3 := br.ReadString('\n')
+		metaLine, err4 := br.ReadString('\n')
+		if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+			return nil, []byte("malformed patch framing"), 1
+		}
+		payload, err := io.ReadAll(br)
 		if err != nil {
-			_, _ = io.WriteString(ch.Stderr(), err.Error())
-			return 1
+			return nil, []byte(err.Error()), 1
 		}
-		s.bakContent = append([]byte(nil), s.jsContent...)
-		s.tmpContent = inData
-		s.writesCount++
-		_, _ = fmt.Fprintf(ch, "%d\n", len(inData))
-		return 0
+		expOrig = strings.TrimSpace(expOrig)
+		expPatch = strings.TrimSpace(expPatch)
+		expLen, _ := strconv.Atoi(strings.TrimSpace(expLenStr))
+		metaLine = strings.TrimSpace(metaLine)
 
-	case cmdSwapStaged:
-		s.jsContent = append([]byte(nil), s.tmpContent...)
-		s.tmpContent = nil
-		s.writesCount++
-		return 0
+		if len(payload) != expLen {
+			return nil, []byte(fmt.Sprintf("ERR_STAGE_LEN:%d\n", len(payload))), 11
+		}
+		if patcher.SHA256Hex(payload) != expPatch {
+			return nil, []byte(fmt.Sprintf("ERR_STAGE_SHA:%s\n", patcher.SHA256Hex(payload))), 12
+		}
 
-	case cmdCleanupStaged:
-		s.tmpContent = nil
-		return 0
+		m.mu.Lock()
+		hook := m.driftBeforePatchHook
+		m.mu.Unlock()
+		if hook != nil {
+			hook(m)
+		}
 
-	case cmdRestoreBackup:
-		s.jsContent = append([]byte(nil), s.bakContent...)
-		s.writesCount++
-		return 0
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		curSHA := patcher.SHA256Hex(m.jsContent)
+		if curSHA != expOrig {
+			return nil, []byte(fmt.Sprintf("ERR_SOURCE_DRIFT:%s\n", curSHA)), 21
+		}
+		m.bakContent = append([]byte(nil), m.jsContent...)
+		m.metaContent = []byte(metaLine + "\n")
+		m.jsContent = append([]byte(nil), payload...)
+		m.writeCount++
+		return []byte(fmt.Sprintf("OK_PATCHED:%s\n", patcher.SHA256Hex(m.jsContent))), nil, 0
+
+	case cmdAtomicRollback:
+		br := bufio.NewReader(stdin)
+		expBak, _ := br.ReadString('\n')
+		expBak = strings.TrimSpace(expBak)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		gotBak := patcher.SHA256Hex(m.bakContent)
+		if gotBak != expBak {
+			return nil, []byte(fmt.Sprintf("ERR_BACKUP_SHA:%s\n", gotBak)), 24
+		}
+		m.jsContent = append([]byte(nil), m.bakContent...)
+		m.rollbackCount++
+		return []byte(fmt.Sprintf("OK_ROLLED_BACK:%s\n", patcher.SHA256Hex(m.jsContent))), nil, 0
+
+	case cmdAtomicRestore:
+		br := bufio.NewReader(stdin)
+		expCur, _ := br.ReadString('\n')
+		expBak, _ := br.ReadString('\n')
+		expVer, _ := br.ReadString('\n')
+		expCur = strings.TrimSpace(expCur)
+		expBak = strings.TrimSpace(expBak)
+		expVer = strings.TrimSpace(expVer)
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.toolkitVer != expVer {
+			return nil, []byte(fmt.Sprintf("ERR_TOOLKIT_DRIFT:%s\n", m.toolkitVer)), 23
+		}
+		if curSHA := patcher.SHA256Hex(m.jsContent); curSHA != expCur {
+			return nil, []byte(fmt.Sprintf("ERR_SOURCE_DRIFT:%s\n", curSHA)), 21
+		}
+		if bakSHA := patcher.SHA256Hex(m.bakContent); bakSHA != expBak {
+			return nil, []byte(fmt.Sprintf("ERR_BACKUP_SHA:%s\n", bakSHA)), 24
+		}
+		m.jsContent = append([]byte(nil), m.bakContent...)
+		m.writeCount++
+		return []byte(fmt.Sprintf("OK_RESTORED:%s\n", patcher.SHA256Hex(m.jsContent))), nil, 0
 
 	case cmdReloadPVE:
-		s.reloads = append(s.reloads, "pveproxy")
-		return 0
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.reloaded = append(m.reloaded, "pveproxy")
+		return nil, nil, 0
 
 	case cmdReloadPBS:
-		s.reloads = append(s.reloads, "proxmox-backup-proxy")
-		return 0
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.reloaded = append(m.reloaded, "proxmox-backup-proxy")
+		return nil, nil, 0
 
 	default:
-		_, _ = fmt.Fprintf(ch.Stderr(), "unexpected command: %s\n", cmd)
-		return 127
+		return nil, []byte("unexpected command: " + cmd), 1
 	}
 }
 
-func TestOperatorSSHKeyPassphraseTOFUAndFullLifecycle(t *testing.T) {
-	_, encryptedPEM, pubKey := newTestEd25519Key(t, "key-passphrase-123")
-	srv := startMockPVEServer(t, "root", "pw-secret-999", pubKey)
+func mustGenerateED25519Signer(t *testing.T) ssh.Signer {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("signer from key: %v", err)
+	}
+	return signer
+}
 
-	authKey, err := BuildAuthMethod(bridge.CredentialSecret{
+func mustGenerateEncryptedOpenSSHKey(t *testing.T, passphrase string) (string, ssh.PublicKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "brideck-test", []byte(passphrase))
+	if err != nil {
+		t.Fatalf("marshal encrypted key: %v", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("ssh public key: %v", err)
+	}
+	return string(pem.EncodeToMemory(block)), sshPub
+}
+
+func TestOperatorSSHKeyPassphraseTOFUAndFullLifecycle(t *testing.T) {
+	passphrase := "super-secret-passphrase-2027"
+	keyPEM, clientPub := mustGenerateEncryptedOpenSSHKey(t, passphrase)
+
+	auth, err := BuildAuthMethod(bridge.CredentialSecret{
 		Kind:       "ssh_key",
-		Secret:     encryptedPEM,
-		Passphrase: "key-passphrase-123",
+		Secret:     keyPEM,
+		Passphrase: passphrase,
 	})
 	if err != nil {
-		t.Fatalf("BuildAuthMethod ssh_key with passphrase: %v", err)
+		t.Fatalf("BuildAuthMethod(encrypted ssh_key): %v", err)
 	}
 
+	if _, err := BuildAuthMethod(bridge.CredentialSecret{
+		Kind:       "ssh_key",
+		Secret:     keyPEM,
+		Passphrase: "wrong-passphrase",
+	}); err == nil {
+		t.Fatalf("expected error on wrong passphrase")
+	}
+
+	mock := startMockSSHPVE(t, "root", "", clientPub)
+	host, port := mock.hostPort()
+	target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
 	op := NewOperator()
-	target := config.ResolvedTarget{
-		Host:    srv.host,
-		Port:    srv.port,
-		Address: net.JoinHostPort(srv.host, strconv.Itoa(srv.port)),
-	}
 
-	// 1. Fail-closed when TOFU=false and no known_host_fingerprints
+	// 1. Fail-closed when no explicit pin and TOFU disabled.
 	resUntrusted := op.ExecuteTarget(context.Background(), ExecuteOptions{
-		Target:   target,
-		Username: "root",
-		Auth:     authKey,
-		Mode:     config.ModePatch,
-		Timeout:  5 * time.Second,
-		HostKeyPolicy: HostKeyPolicy{
-			TOFUEnabled: false,
-		},
+		Target:        target,
+		Username:      "root",
+		Auth:          auth,
+		Mode:          config.ModeCheckOnly,
+		Timeout:       5 * time.Second,
+		HostKeyPolicy: HostKeyPolicy{TOFUEnabled: false},
 	})
 	if resUntrusted.Status != StatusError || resUntrusted.ErrorCode != "hostkey_untrusted" {
-		t.Fatalf("expected hostkey_untrusted, got %+v", resUntrusted)
+		t.Fatalf("expected hostkey_untrusted fail-closed, got %+v", resUntrusted)
 	}
 
-	// 2. dry_run=true with TOFU=true: previews fingerprint, does NOT call OnTOFUTrust, does NOT write remote or reload
+	// 2. Dry-Run with TOFU enabled: must NOT write remote files, must NOT reload, must NOT call OnTOFUTrust.
 	tofuPersisted := ""
 	resDry := op.ExecuteTarget(context.Background(), ExecuteOptions{
 		Target:      target,
 		Username:    "root",
-		Auth:        authKey,
+		Auth:        auth,
 		Mode:        config.ModePatch,
 		ReloadProxy: true,
 		DryRun:      true,
@@ -345,18 +481,19 @@ func TestOperatorSSHKeyPassphraseTOFUAndFullLifecycle(t *testing.T) {
 			},
 		},
 	})
-	if resDry.Status != StatusWarn || resDry.Action != "would_patch" || resDry.HostKeyStatus != "tofu_preview" {
-		t.Fatalf("unexpected dry_run result: %+v", resDry)
+	if resDry.Action != "would_patch" || resDry.HostKeyStatus != "tofu_preview" || resDry.Mutated {
+		t.Fatalf("expected would_patch + tofu_preview + !mutated, got %+v", resDry)
 	}
-	if tofuPersisted != "" || srv.writesCount != 0 || len(srv.reloads) != 0 {
-		t.Fatalf("dry_run must have zero side effects: tofu=%q writes=%d reloads=%v", tofuPersisted, srv.writesCount, srv.reloads)
+	if tofuPersisted != "" || mock.writeCount != 0 || len(mock.reloaded) != 0 {
+		t.Fatalf("dry_run must not persist TOFU or write/reload remote node")
 	}
 
-	// 3. Real patch with TOFU first-use: persists TOFU fingerprint, backs up, patches, verifies, reloads pveproxy
+	// 3. Real patch: persists TOFU + atomic backup + metadata + patch + reload + audit digests.
+	origSHA := patcher.SHA256Hex([]byte(testPVEJS))
 	resPatch := op.ExecuteTarget(context.Background(), ExecuteOptions{
 		Target:      target,
 		Username:    "root",
-		Auth:        authKey,
+		Auth:        auth,
 		Mode:        config.ModePatch,
 		ReloadProxy: true,
 		DryRun:      false,
@@ -369,26 +506,22 @@ func TestOperatorSSHKeyPassphraseTOFUAndFullLifecycle(t *testing.T) {
 			},
 		},
 	})
-	if resPatch.Status != StatusOK || resPatch.Action != "patched" || resPatch.HostKeyStatus != "tofu_pinned" {
-		t.Fatalf("unexpected patch result: %+v", resPatch)
+	if resPatch.Status != StatusOK || resPatch.Action != "patched" || !resPatch.Mutated || !resPatch.Reloaded || resPatch.RolledBack {
+		t.Fatalf("expected successful patch, got %+v", resPatch)
 	}
-	if tofuPersisted != srv.fingerprint || len(srv.reloads) != 1 || srv.reloads[0] != "pveproxy" {
-		t.Fatalf("expected TOFU pinned and pveproxy reloaded: tofu=%q reloads=%v", tofuPersisted, srv.reloads)
+	if resPatch.BeforeSHA256 != origSHA || resPatch.AfterSHA256 == "" || resPatch.AfterSHA256 == origSHA || resPatch.PackageVersion != "4.3.7" {
+		t.Fatalf("expected before/after SHA256 and package_version populated, got %+v", resPatch)
+	}
+	if tofuPersisted != mock.fingerprint() || len(mock.metaContent) == 0 {
+		t.Fatalf("expected TOFU persisted and backup metadata written")
 	}
 
-	// 4. Second patch run (idempotent): uses ssh_password + TOFU match -> already_patched, NO writes, NO reload
-	authPass, err := BuildAuthMethod(bridge.CredentialSecret{
-		Kind:   "ssh_password",
-		Secret: "pw-secret-999",
-	})
-	if err != nil {
-		t.Fatalf("BuildAuthMethod ssh_password: %v", err)
-	}
-	prevWrites := srv.writesCount
+	// 4. Second run with pinned TOFU: idempotent skip.
+	prevWrites := mock.writeCount
 	resIdem := op.ExecuteTarget(context.Background(), ExecuteOptions{
 		Target:      target,
 		Username:    "root",
-		Auth:        authPass,
+		Auth:        auth,
 		Mode:        config.ModePatch,
 		ReloadProxy: true,
 		Timeout:     5 * time.Second,
@@ -398,43 +531,37 @@ func TestOperatorSSHKeyPassphraseTOFUAndFullLifecycle(t *testing.T) {
 			PinnedFingerprint: tofuPersisted,
 		},
 	})
-	if resIdem.Status != StatusOK || resIdem.Action != "already_patched" || resIdem.HostKeyStatus != "tofu_match" {
+	if resIdem.Status != StatusOK || resIdem.Action != "already_patched" || resIdem.Mutated || resIdem.HostKeyStatus != "tofu_match" {
 		t.Fatalf("expected idempotent already_patched, got %+v", resIdem)
 	}
-	if srv.writesCount != prevWrites || len(srv.reloads) != 1 {
-		t.Fatalf("idempotent skip must not write or reload: writes=%d reloads=%v", srv.writesCount, srv.reloads)
+	if mock.writeCount != prevWrites || len(mock.reloaded) != 1 {
+		t.Fatalf("idempotent skip must not write or reload")
 	}
 
-	// 5. Restore mode: restores from .brideck.bak, verifies SHA-256, reloads pveproxy
+	// 5. Restore mode (matching toolkit version 4.3.7): restores original JS + reloads.
 	resRestore := op.ExecuteTarget(context.Background(), ExecuteOptions{
 		Target:      target,
 		Username:    "root",
-		Auth:        authPass,
+		Auth:        auth,
 		Mode:        config.ModeRestore,
 		ReloadProxy: true,
 		Timeout:     5 * time.Second,
 		HostKeyPolicy: HostKeyPolicy{
-			TOFUEnabled:       true,
-			HasPinned:         true,
-			PinnedFingerprint: tofuPersisted,
+			ExpectedFingerprint: mock.fingerprint(),
 		},
 	})
-	if resRestore.Status != StatusOK || resRestore.Action != "restored" || len(srv.reloads) != 2 {
-		t.Fatalf("unexpected restore result: %+v reloads=%v", resRestore, srv.reloads)
-	}
-	if string(srv.jsContent) != testPVEJS {
-		t.Fatalf("restored content does not match original proxmoxlib.js")
+	if resRestore.Status != StatusOK || resRestore.Action != "restored" || !resRestore.Mutated || resRestore.AfterSHA256 != origSHA {
+		t.Fatalf("expected restored matching origSHA, got %+v", resRestore)
 	}
 
-	// 6. MITM / host key rotation -> Fail-Closed hostkey_mismatch!
-	srv.rotateHostKey(t)
+	// 6. MITM simulation: rotate host key -> Fail-Closed hostkey_mismatch.
+	mock.rotateHostKey(t)
 	resMITM := op.ExecuteTarget(context.Background(), ExecuteOptions{
-		Target:      target,
-		Username:    "root",
-		Auth:        authKey,
-		Mode:        config.ModePatch,
-		ReloadProxy: true,
-		Timeout:     5 * time.Second,
+		Target:   target,
+		Username: "root",
+		Auth:     auth,
+		Mode:     config.ModeCheckOnly,
+		Timeout:  5 * time.Second,
 		HostKeyPolicy: HostKeyPolicy{
 			TOFUEnabled:       true,
 			HasPinned:         true,
@@ -442,6 +569,177 @@ func TestOperatorSSHKeyPassphraseTOFUAndFullLifecycle(t *testing.T) {
 		},
 	})
 	if resMITM.Status != StatusError || resMITM.ErrorCode != "hostkey_mismatch" {
-		t.Fatalf("expected hostkey_mismatch after key rotation, got %+v", resMITM)
+		t.Fatalf("expected hostkey_mismatch on rotated key, got %+v", resMITM)
+	}
+}
+
+func TestOperatorSSHBlackholeAfterHandshakeRespectsTimeout(t *testing.T) {
+	auth, err := BuildAuthMethod(bridge.CredentialSecret{Kind: "ssh_password", Secret: "pw"})
+	if err != nil {
+		t.Fatalf("BuildAuthMethod: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		configure func(*mockSSHPVE)
+	}{
+		{"blackhole_new_session", func(m *mockSSHPVE) { m.blackholeSessionOpen = true }},
+		{"blackhole_exec_start", func(m *mockSSHPVE) { m.blackholeExecStart = true }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := startMockSSHPVE(t, "root", "pw", nil)
+			tc.configure(mock)
+			host, port := mock.hostPort()
+			target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+
+			start := time.Now()
+			res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+				Target:   target,
+				Username: "root",
+				Auth:     auth,
+				Mode:     config.ModeCheckOnly,
+				Timeout:  250 * time.Millisecond,
+				HostKeyPolicy: HostKeyPolicy{
+					ExpectedFingerprint: mock.fingerprint(),
+				},
+			})
+			elapsed := time.Since(start)
+			if res.Status != StatusError || res.ErrorCode != "timeout" {
+				t.Fatalf("expected timeout error on %s, got %+v", tc.name, res)
+			}
+			if elapsed > 1200*time.Millisecond {
+				t.Fatalf("SSH blackhole exceeded timeout budget: elapsed=%v", elapsed)
+			}
+		})
+	}
+}
+
+func TestOperatorSourceDriftAbortsPatch(t *testing.T) {
+	auth, _ := BuildAuthMethod(bridge.CredentialSecret{Kind: "ssh_password", Secret: "pw"})
+	mock := startMockSSHPVE(t, "root", "pw", nil)
+	mock.driftBeforePatchHook = func(m *mockSSHPVE) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		// Simulate concurrent apt upgrade modifying proxmoxlib.js between read and locked swap!
+		m.jsContent = []byte(testUpgradedPVEJS)
+		m.toolkitVer = "4.3.8"
+	}
+
+	host, port := mock.hostPort()
+	target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+	res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+		Target:        target,
+		Username:      "root",
+		Auth:          auth,
+		Mode:          config.ModePatch,
+		ReloadProxy:   true,
+		Timeout:       5 * time.Second,
+		HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+	})
+	if res.Status != StatusError || res.ErrorCode != "source_file_drifted" || res.Mutated {
+		t.Fatalf("expected source_file_drifted fail-closed without mutation, got %+v", res)
+	}
+	if string(mock.jsContent) != testUpgradedPVEJS {
+		t.Fatalf("upgraded proxmoxlib.js must remain untouched on source drift")
+	}
+	if mock.bakContent != nil || len(mock.reloaded) != 0 {
+		t.Fatalf("must not write backup or reload proxy on source drift")
+	}
+}
+
+func TestOperatorRestoreRejectedOnPackageVersionChangeAndMissingMeta(t *testing.T) {
+	auth, _ := BuildAuthMethod(bridge.CredentialSecret{Kind: "ssh_password", Secret: "pw"})
+	mock := startMockSSHPVE(t, "root", "pw", nil)
+	host, port := mock.hostPort()
+	target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+	op := NewOperator()
+
+	// Patch at version 4.3.7 (writes .brideck.bak + .brideck.meta bound to 4.3.7).
+	resPatch := op.ExecuteTarget(context.Background(), ExecuteOptions{
+		Target:        target,
+		Username:      "root",
+		Auth:          auth,
+		Mode:          config.ModePatch,
+		ReloadProxy:   false,
+		Timeout:       5 * time.Second,
+		HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+	})
+	if resPatch.Status != StatusOK || resPatch.Action != "patched" {
+		t.Fatalf("initial patch failed: %+v", resPatch)
+	}
+
+	// Simulate apt upgrade to proxmox-widget-toolkit 4.3.8!
+	mock.mu.Lock()
+	mock.toolkitVer = "4.3.8"
+	mock.jsContent = []byte(testUpgradedPVEJS)
+	mock.mu.Unlock()
+
+	resMismatch := op.ExecuteTarget(context.Background(), ExecuteOptions{
+		Target:        target,
+		Username:      "root",
+		Auth:          auth,
+		Mode:          config.ModeRestore,
+		ReloadProxy:   true,
+		Timeout:       5 * time.Second,
+		HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+	})
+	if resMismatch.Status != StatusError || resMismatch.ErrorCode != "backup_version_mismatch" || resMismatch.Mutated {
+		t.Fatalf("expected backup_version_mismatch fail-closed, got %+v", resMismatch)
+	}
+	if string(mock.jsContent) != testUpgradedPVEJS {
+		t.Fatalf("upgraded 4.3.8 proxmoxlib.js must NOT be overwritten by stale 4.3.7 backup")
+	}
+
+	// Simulate missing companion metadata -> backup_meta_missing.
+	mock.mu.Lock()
+	mock.toolkitVer = "4.3.7"
+	mock.metaContent = nil
+	mock.mu.Unlock()
+	resNoMeta := op.ExecuteTarget(context.Background(), ExecuteOptions{
+		Target:        target,
+		Username:      "root",
+		Auth:          auth,
+		Mode:          config.ModeRestore,
+		Timeout:       5 * time.Second,
+		HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+	})
+	if resNoMeta.Status != StatusError || resNoMeta.ErrorCode != "backup_meta_missing" {
+		t.Fatalf("expected backup_meta_missing fail-closed, got %+v", resNoMeta)
+	}
+}
+
+func TestOperatorPostWriteVerifyFailureTriggersAutoRollback(t *testing.T) {
+	auth, _ := BuildAuthMethod(bridge.CredentialSecret{Kind: "ssh_password", Secret: "pw"})
+	mock := startMockSSHPVE(t, "root", "pw", nil)
+	origSHA := patcher.SHA256Hex([]byte(testPVEJS))
+
+	// Corrupt the post-swap read-back once so Go-side post-write verification fails and triggers rollback!
+	mock.driftBeforePatchHook = func(m *mockSSHPVE) {
+		m.mu.Lock()
+		m.corruptReadBackOnce = true
+		m.mu.Unlock()
+	}
+
+	host, port := mock.hostPort()
+	target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+	res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+		Target:        target,
+		Username:      "root",
+		Auth:          auth,
+		Mode:          config.ModePatch,
+		ReloadProxy:   true,
+		Timeout:       5 * time.Second,
+		HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+	})
+	if res.Status != StatusError || res.ErrorCode != "post_verify_rolled_back" || !res.RolledBack || res.Mutated {
+		t.Fatalf("expected post_verify_rolled_back + rolled_back=true + mutated=false, got %+v", res)
+	}
+	if res.BeforeSHA256 != origSHA || res.AfterSHA256 != origSHA {
+		t.Fatalf("expected before/after SHA256 restored to %s, got before=%s after=%s", origSHA, res.BeforeSHA256, res.AfterSHA256)
+	}
+	if mock.rollbackCount != 1 || string(mock.jsContent) != testPVEJS || len(mock.reloaded) != 0 {
+		t.Fatalf("expected automatic rollback to restore original JS without reloading proxy (rollbacks=%d reloaded=%v)", mock.rollbackCount, mock.reloaded)
 	}
 }

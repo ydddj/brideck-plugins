@@ -99,7 +99,7 @@ BriDeck 宿主持有 `/var/run/docker.sock`（等同宿主机 root 权限）及�
 }
 ```
 
-> 注：`api_url` 与 `api_token` 可由 Core 在请求体按次注入，或由 Sidecar 进程环境 `BRIDECK_PLUGIN_API` / `BRIDECK_PLUGIN_TOKEN` 提供；严禁写入任何日志。
+> 注：对于消费 `credentials:read` 等高权限回调或涉及远端写操作的 `http` Sidecar 插件（如 `pve-nag-guard`），**必须**配置非空入站令牌（如 `--token` / `PVE_NAG_GUARD_TOKEN`，缺失时拒绝启动且 `/run` Fail-Closed 返回 `503`），并且出站回调**必须**严格绑定进程部署环境注入的可信 `BRIDECK_PLUGIN_API` 与 `BRIDECK_PLUGIN_TOKEN`，严禁将部署级令牌发送至请求载荷中任意或不一致的 `api_url`，严禁允许请求体覆盖部署级回调目标或凭据；严禁写入任何日志。
 
 - **超时与上限**：Core 调用硬超时 **15 秒**，响应体上限 **2 MiB**。
 - **响应体**：返回单个合法 JSON `RunResult`（见第五节）。

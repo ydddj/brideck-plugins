@@ -50,12 +50,22 @@ func TestParseAndValidateValidCases(t *testing.T) {
 		t.Fatalf("unexpected KV host key format: %q", kvKey)
 	}
 
-	// Empty targets allowed (falls back to credential target_hint in runner).
+	// Empty targets allowed (falls back to credential target_hint in runner); default mode is read-only check_only.
 	cfgEmptyTargets, err := ParseAndValidate(map[string]any{
 		"credential_id": "cred_abcdef0123456789",
 	})
-	if err != nil || len(cfgEmptyTargets.Targets) != 0 || cfgEmptyTargets.Mode != ModePatch || !cfgEmptyTargets.TOFUTrustOnFirstUse {
+	if err != nil || len(cfgEmptyTargets.Targets) != 0 || cfgEmptyTargets.Mode != ModeCheckOnly || !cfgEmptyTargets.TOFUTrustOnFirstUse {
 		t.Fatalf("unexpected defaults: cfg=%+v err=%v", cfgEmptyTargets, err)
+	}
+
+	// Canonical target deduplication across default port, mapped IPv4, case, and trailing dot.
+	dupTargets, err := ParseTargets("10.1.1.10, 10.1.1.10:22, [::ffff:10.1.1.10]:22, PVE1.LAN., pve1.lan:22")
+	if err != nil {
+		t.Fatalf("ParseTargets failed: %v", err)
+	}
+	deduped := ResolveTargets(dupTargets, 22)
+	if len(deduped) != 2 || deduped[0].Address != "10.1.1.10:22" || deduped[1].Address != "pve1.lan:22" {
+		t.Fatalf("expected 2 deduplicated canonical targets, got %+v", deduped)
 	}
 }
 

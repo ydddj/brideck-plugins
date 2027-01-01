@@ -68,3 +68,18 @@ func TestHealthzAndAuthAndLimits(t *testing.T) {
 		t.Fatalf("expected RunResult error, got %s", rec.Body.String())
 	}
 }
+
+func TestHandleRunEmptyTokenFailClosed503(t *testing.T) {
+	for _, tok := range []string{"", "   \t\n"} {
+		srv := &Server{
+			Runner: &runner.Runner{},
+			Token:  tok,
+		}
+		h := srv.Handler()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/run", strings.NewReader(`{"dry_run":true,"config":{}}`)))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("token=%q: expected 503 Service Unavailable fail-closed, got %d (%s)", tok, rec.Code, rec.Body.String())
+		}
+	}
+}

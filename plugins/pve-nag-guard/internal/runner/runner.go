@@ -3,10 +3,15 @@ package runner
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +37,7 @@ const (
 type RunRequest struct {
 	Trigger  string         `json:"trigger"`
 	DryRun   bool           `json:"dry_run"`
+	Actor    string         `json:"actor,omitempty"`
 	Config   map[string]any `json:"config"`
 	TraceID  string         `json:"trace_id,omitempty"`
 	APIURL   string         `json:"api_url,omitempty"`
@@ -73,6 +79,11 @@ type pendingNotification struct {
 	msg        bridge.NotifyMessage
 }
 
+type targetExecutionPlan struct {
+	target     config.ResolvedTarget
+	resolvedIP netip.Addr
+}
+
 func (r *Runner) now() time.Time {
 	if r != nil && r.Now != nil {
 		return r.Now()
@@ -87,8 +98,8 @@ func (r *Runner) operator() *sshops.Operator {
 	return sshops.NewOperator()
 }
 
-// Execute validates config, retrieves the M19 SSH credential, runs SSH checks/patches/restores,
-// and executes BriDeck callbacks (strictly skipped on dry_run).
+// Execute validates config, enforces trust/schedule boundaries, retrieves the M19 SSH credential,
+// runs SSH checks/patches/restores, and executes BriDeck callbacks (strictly skipped on dry_run).
 func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	secrets := make([]string, 0, 5)
 	addSecret := func(s string) {
@@ -102,43 +113,60 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		addSecret(pt)
 	}
 
-	errorResult := func(summary, errDetail string) RunResult {
+	actor := strings.TrimSpace(req.Actor)
+	trigger := strings.TrimSpace(req.Trigger)
+
+	errorResult := func(summary, errCode, errDetail, mode, credID string) RunResult {
 		cleanSummary := redact.Sanitize(summary, secrets...)
 		cleanErr := redact.Sanitize(errDetail, secrets...)
+		detail := map[string]any{
+			"plugin_id":        PluginID,
+			"version":          PluginVersion,
+			"actor":            redact.Sanitize(actor, secrets...),
+			"trigger":          trigger,
+			"dry_run":          req.DryRun,
+			"mode":             mode,
+			"credential_id":    credID,
+			"resolved_targets": []string{},
+			"mutated_count":    0,
+			"error_code":       errCode,
+			"error":            cleanErr,
+		}
 		return RunResult{
 			Status:  "error",
 			Summary: cleanSummary,
-			Detail: map[string]any{
-				"plugin_id": PluginID,
-				"version":   PluginVersion,
-				"dry_run":   req.DryRun,
-				"error":     cleanErr,
-			},
+			Detail:  detail,
 		}
 	}
 
 	cfg, err := config.ParseAndValidate(req.Config)
 	if err != nil {
-		return errorResult("配置校验失败："+err.Error(), err.Error())
+		return errorResult("配置校验失败："+err.Error(), "invalid_config", err.Error(), "", "")
+	}
+
+	// #1219-R1-004: restore is strictly forbidden under scheduled trigger (manual confirmation only).
+	if strings.EqualFold(trigger, "schedule") && cfg.Mode == config.ModeRestore {
+		msg := "定时任务（schedule）禁止执行 restore 模式，仅允许手动二次确认触发"
+		return errorResult(msg, "schedule_restore_forbidden", msg, cfg.Mode, cfg.CredentialID)
 	}
 
 	client, skipReason, clientErr := r.resolveBridge(req)
 	if skipReason != "" {
 		msg := "缺少插件回调令牌（BRIDECK_PLUGIN_TOKEN），无法调用 M19 凭据库（credentials:read）"
-		return errorResult(msg, skipReason)
+		return errorResult(msg, skipReason, skipReason, cfg.Mode, cfg.CredentialID)
 	}
 	if clientErr != nil {
-		return errorResult("初始化 BriDeck 回调客户端失败："+clientErr.Error(), clientErr.Error())
+		return errorResult("BriDeck 回调信任校验失败："+clientErr.Error(), "untrusted_callback_target", clientErr.Error(), cfg.Mode, cfg.CredentialID)
 	}
 	if client == nil {
-		msg := "缺少 BriDeck 回调地址（BRIDECK_PLUGIN_API），无法拉取 M19 凭据"
-		return errorResult(msg, "missing_bridge_api")
+		msg := "缺少部署级 BriDeck 回调地址（BRIDECK_PLUGIN_API），无法拉取 M19 凭据"
+		return errorResult(msg, "missing_bridge_api", "missing_bridge_api", cfg.Mode, cfg.CredentialID)
 	}
 
 	// Fetch credential from BriDeck Core M19 credential store (in-memory only).
 	cred, err := client.GetCredential(ctx, cfg.CredentialID)
 	if err != nil {
-		return errorResult("拉取 M19 凭据失败："+err.Error(), err.Error())
+		return errorResult("拉取 M19 凭据失败："+err.Error(), "credential_fetch_failed", err.Error(), cfg.Mode, cfg.CredentialID)
 	}
 	addSecret(cred.Secret)
 	addSecret(cred.Passphrase)
@@ -154,7 +182,7 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	cred.Passphrase = ""
 
 	if err != nil {
-		return errorResult("M19 凭据构建 SSH 认证失败："+err.Error(), err.Error())
+		return errorResult("M19 凭据构建 SSH 认证失败："+err.Error(), "credential_auth_failed", err.Error(), cfg.Mode, cfg.CredentialID)
 	}
 	if credUser == "" {
 		credUser = config.DefaultSSHUser
@@ -164,19 +192,24 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	if len(rawTargets) == 0 {
 		if credHint == "" {
 			msg := "未指定 targets 且所选 M19 凭据未配置 target_hint"
-			return errorResult(msg, msg)
+			return errorResult(msg, "missing_targets", msg, cfg.Mode, cfg.CredentialID)
 		}
 		parsedHint, err := config.ParseTargets(credHint)
 		if err != nil {
 			msg := "M19 凭据 target_hint 格式无效：" + err.Error()
-			return errorResult(msg, msg)
+			return errorResult(msg, "invalid_target_hint", msg, cfg.Mode, cfg.CredentialID)
 		}
 		rawTargets = parsedHint
 	}
 	targets := config.ResolveTargets(rawTargets, credPort)
 
 	probeCtx, probeCancel := deriveProbeContext(ctx, req.DryRun)
-	results := r.executeAll(ctx, probeCtx, client, cfg, targets, credUser, auth, req.DryRun, secrets)
+	plans := r.deduplicateResolvedTargets(probeCtx, targets)
+	resolvedTargetAddrs := make([]string, 0, len(plans))
+	for _, p := range plans {
+		resolvedTargetAddrs = append(resolvedTargetAddrs, p.target.Address)
+	}
+	results := r.executeAll(ctx, probeCtx, client, cfg, plans, credUser, auth, req.DryRun, secrets)
 	probeCancel()
 
 	counts := map[string]int{
@@ -193,10 +226,14 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		"failed":          0,
 	}
 	overallHealth := sshops.StatusOK
+	mutatedCount := 0
 	for _, res := range results {
 		counts[res.Status]++
 		if _, known := counts[res.Action]; known {
 			counts[res.Action]++
+		}
+		if res.Mutated {
+			mutatedCount++
 		}
 		if severityRank(res.Status) > severityRank(overallHealth) {
 			overallHealth = res.Status
@@ -246,15 +283,28 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		callbackWarnings = append(callbackWarnings, warns...)
 	}
 
+	// #1219-R1-P2-001: If mode is patch/restore (!dryRun) and zero targets succeeded or idempotently skipped,
+	// return RunResult.Status="error" while preserving full target diagnostics & overall_health.
+	runStatus := "ok"
+	if !req.DryRun && (cfg.Mode == config.ModePatch || cfg.Mode == config.ModeRestore) && len(results) > 0 {
+		succeededOrIdempotent := counts["patched"] + counts["already_patched"] + counts["restored"]
+		if succeededOrIdempotent == 0 {
+			runStatus = "error"
+		}
+	}
+
 	detail := map[string]any{
 		"plugin_id":          PluginID,
 		"version":            PluginVersion,
-		"trigger":            req.Trigger,
+		"actor":              redact.Sanitize(actor, secrets...),
+		"trigger":            trigger,
 		"dry_run":            req.DryRun,
 		"mode":               cfg.Mode,
 		"credential_id":      cfg.CredentialID,
 		"credential_name":    redact.Sanitize(credName, secrets...),
 		"credential_kind":    credKind,
+		"resolved_targets":   resolvedTargetAddrs,
+		"mutated_count":      mutatedCount,
 		"reload_proxy":       cfg.ReloadProxy,
 		"overall_health":     overallHealth,
 		"checked_at":         now.Format(time.RFC3339),
@@ -269,54 +319,110 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	}
 
 	return RunResult{
-		Status:  "ok",
+		Status:  runStatus,
 		Summary: summary,
 		Detail:  detail,
 	}
 }
 
+// resolveBridge strictly binds outbound Core callbacks to deployment-injected DefaultAPI + DefaultAuth.
+// Request payloads may NEVER override the callback target or send DefaultAuth to an untrusted api_url.
 func (r *Runner) resolveBridge(req RunRequest) (bridge.Client, string, error) {
+	reqAPI := strings.TrimSpace(req.APIURL)
+	reqToken := strings.TrimSpace(req.APIToken)
+	defaultAPI := strings.TrimSpace(r.DefaultAPI)
+	defaultAuth := strings.TrimSpace(r.DefaultAuth)
+
+	if reqAPI != "" {
+		if defaultAPI == "" {
+			return nil, "", errors.New("request payload api_url rejected: deployment BRIDECK_PLUGIN_API is not configured (fail-closed)")
+		}
+		canonReq, err := bridge.CanonicalBaseURL(reqAPI)
+		if err != nil {
+			return nil, "", errors.New("request payload api_url is invalid (fail-closed)")
+		}
+		canonDef, err := bridge.CanonicalBaseURL(defaultAPI)
+		if err != nil {
+			return nil, "", err
+		}
+		if canonReq != canonDef {
+			return nil, "", errors.New("request payload api_url does not match deployment BRIDECK_PLUGIN_API (fail-closed)")
+		}
+	}
+
+	if reqToken != "" {
+		if defaultAuth == "" || subtle.ConstantTimeCompare([]byte(reqToken), []byte(defaultAuth)) != 1 {
+			return nil, "", errors.New("request payload api_token override is forbidden (fail-closed)")
+		}
+	}
+
 	if r.Bridge != nil {
 		return r.Bridge, "", nil
 	}
-	apiURL := strings.TrimSpace(req.APIURL)
-	if apiURL == "" {
-		apiURL = strings.TrimSpace(r.DefaultAPI)
-	}
-	apiToken := strings.TrimSpace(req.APIToken)
-	if apiToken == "" {
-		apiToken = strings.TrimSpace(r.DefaultAuth)
-	}
-	if apiURL == "" {
+	if defaultAPI == "" {
 		return nil, "", nil
 	}
-	if apiToken == "" {
+	if defaultAuth == "" {
 		return nil, "missing_plugin_token", nil
 	}
-	c, err := bridge.NewHTTPClient(apiURL, apiToken)
+	c, err := bridge.NewHTTPClient(defaultAPI, defaultAuth)
 	return c, "", err
+}
+
+// deduplicateResolvedTargets prevents concurrent self-collisions when multiple target aliases
+// (e.g. "pve1.lan:22" and "10.1.1.10:22") resolve to the same canonical IP:port.
+func (r *Runner) deduplicateResolvedTargets(ctx context.Context, targets []config.ResolvedTarget) []targetExecutionPlan {
+	op := r.operator()
+	plans := make([]targetExecutionPlan, 0, len(targets))
+	seenIPPort := make(map[string]struct{}, len(targets))
+	seenAddr := make(map[string]struct{}, len(targets))
+
+	for _, t := range targets {
+		if _, dup := seenAddr[t.Address]; dup {
+			continue
+		}
+		seenAddr[t.Address] = struct{}{}
+
+		ip, err := op.ResolveTargetIP(ctx, t.Host)
+		if err != nil {
+			// Keep unresolvable/blocked targets so ExecuteTarget emits deterministic error diagnostics.
+			plans = append(plans, targetExecutionPlan{target: t})
+			continue
+		}
+		ipPortKey := net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(t.Port))
+		if _, dup := seenIPPort[ipPortKey]; dup {
+			continue
+		}
+		seenIPPort[ipPortKey] = struct{}{}
+		plans = append(plans, targetExecutionPlan{
+			target:     t,
+			resolvedIP: ip.Unmap(),
+		})
+	}
+	return plans
 }
 
 func (r *Runner) executeAll(
 	parentCtx, probeCtx context.Context,
 	client bridge.Client,
 	cfg config.Config,
-	targets []config.ResolvedTarget,
+	plans []targetExecutionPlan,
 	username string,
 	auth ssh.AuthMethod,
 	dryRun bool,
 	secrets []string,
 ) []sshops.NodeResult {
-	results := make([]sshops.NodeResult, len(targets))
+	results := make([]sshops.NodeResult, len(plans))
 	sem := make(chan struct{}, maxConcurrency)
 	var wg sync.WaitGroup
 	op := r.operator()
 	perTargetTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 
-	for i, target := range targets {
+	for i, plan := range plans {
 		wg.Add(1)
-		go func(idx int, t config.ResolvedTarget) {
+		go func(idx int, p targetExecutionPlan) {
 			defer wg.Done()
+			t := p.target
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -328,11 +434,14 @@ func (r *Runner) executeAll(
 					msg = "probe phase budget exceeded before completion"
 				}
 				results[idx] = sshops.NodeResult{
-					Target:    t.Address,
-					Status:    sshops.StatusError,
-					Action:    "failed",
-					ErrorCode: code,
-					Error:     msg,
+					Target:      t.Address,
+					FilePath:    sshops.TargetJSPath,
+					BackupPath:  sshops.BackupJSPath,
+					Status:      sshops.StatusError,
+					Action:      "failed",
+					ActionTaken: "failed",
+					ErrorCode:   code,
+					Error:       msg,
 				}
 				return
 			}
@@ -354,11 +463,14 @@ func (r *Runner) executeAll(
 						errMsg = "probe phase budget exceeded before completion"
 					}
 					results[idx] = sshops.NodeResult{
-						Target:    t.Address,
-						Status:    sshops.StatusError,
-						Action:    "failed",
-						ErrorCode: code,
-						Error:     redact.Sanitize(errMsg, secrets...),
+						Target:      t.Address,
+						FilePath:    sshops.TargetJSPath,
+						BackupPath:  sshops.BackupJSPath,
+						Status:      sshops.StatusError,
+						Action:      "failed",
+						ActionTaken: "failed",
+						ErrorCode:   code,
+						Error:       redact.Sanitize(errMsg, secrets...),
 					}
 					return
 				}
@@ -366,11 +478,14 @@ func (r *Runner) executeAll(
 					normFP, normErr := config.NormalizeSHA256Fingerprint(pinned)
 					if normErr != nil {
 						results[idx] = sshops.NodeResult{
-							Target:    t.Address,
-							Status:    sshops.StatusError,
-							Action:    "failed",
-							ErrorCode: "tofu_kv_corrupted",
-							Error:     "stored TOFU host key fingerprint is invalid (fail-closed)",
+							Target:      t.Address,
+							FilePath:    sshops.TargetJSPath,
+							BackupPath:  sshops.BackupJSPath,
+							Status:      sshops.StatusError,
+							Action:      "failed",
+							ActionTaken: "failed",
+							ErrorCode:   "tofu_kv_corrupted",
+							Error:       "stored TOFU host key fingerprint is invalid (fail-closed)",
 						}
 						return
 					}
@@ -385,6 +500,7 @@ func (r *Runner) executeAll(
 
 			res := op.ExecuteTarget(probeCtx, sshops.ExecuteOptions{
 				Target:        t,
+				ResolvedIP:    p.resolvedIP,
 				Username:      username,
 				Auth:          auth,
 				Mode:          cfg.Mode,
@@ -402,7 +518,7 @@ func (r *Runner) executeAll(
 				}
 			}
 			results[idx] = res
-		}(i, target)
+		}(i, plan)
 	}
 	wg.Wait()
 
@@ -450,7 +566,6 @@ func (r *Runner) runCallbacks(
 		if res.Status == sshops.StatusOK {
 			isActionChange := res.Action == "patched" || res.Action == "restored"
 			if isActionChange && cfg.NotifyOnChange {
-				// Immediate change notification on patch or restore; also clear prior fault state on delivery.
 				pending = append(pending, pendingNotification{
 					stateKey:   stateKey,
 					isChange:   true,
@@ -491,7 +606,6 @@ func (r *Runner) runCallbacks(
 			continue
 		}
 
-		// Non-OK status (warn/error): unpatched in check_only, hostkey_mismatch, pattern_unmatched, ssh failure, etc.
 		escalated := hadPrev && (severityRank(res.Status) > severityRank(prev.Status) || (res.ErrorCode != "" && res.ErrorCode != prev.ErrorCode))
 		shouldNotify := !hadPrev ||
 			prev.Status == sshops.StatusOK ||
@@ -712,7 +826,7 @@ func buildChangeNotify(res sshops.NodeResult) bridge.NotifyMessage {
 		reloaded = strings.Join(res.ReloadedServices, ", ")
 	}
 	summary := fmt.Sprintf("节点 %s（%s，toolkit=%s）执行动作 %s 成功，已重载服务：%s",
-		res.Target, res.NodeType, res.ToolkitVersion, res.Action, reloaded)
+		res.Target, res.NodeType, res.PackageVersion, res.Action, reloaded)
 	return bridge.NotifyMessage{
 		Title:     title,
 		Summary:   summary,
