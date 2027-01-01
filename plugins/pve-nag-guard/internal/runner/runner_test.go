@@ -256,6 +256,18 @@ func (m *mockPVENode) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, 
 		}
 		return append([]byte(nil), m.jsContent...), nil, 0
 
+	case strings.Contains(cmd, "TOOLKIT_VER:") && strings.Contains(cmd, "TARGET_SHA:"):
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.jsContent == nil {
+			return nil, []byte("No such file"), 1
+		}
+		var buf bytes.Buffer
+		buf.WriteString("TOOLKIT_VER:" + m.toolkitVer + "\n")
+		buf.WriteString("TARGET_SHA:" + patcher.SHA256Hex(m.jsContent) + "\n")
+		buf.Write(m.jsContent)
+		return buf.Bytes(), nil, 0
+
 	case cmd == "cat "+sshops.BackupJSPath:
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -576,7 +588,8 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 	}
 	assertNoSecretLeaks(t, "dry_run", dryRes, core, pluginToken, passphrase, encKeyPEM)
 
-	// 2. Real Patch run: verifies structured audit fields (actor, before/after SHA256, mutated_count, file/backup path).
+	// 2. Real Patch run: verifies explicit target binding + structured audit fields (actor, before/after SHA256, mutated_count, file/backup path).
+	explicitTarget := fmt.Sprintf("%s:%d", host, port)
 	origSHA := patcher.SHA256Hex([]byte(samplePVEJS))
 	patchRes := r.Execute(context.Background(), RunRequest{
 		Trigger: "manual",
@@ -584,6 +597,7 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 		Actor:   "admin-user",
 		Config: map[string]any{
 			"credential_id":           credID,
+			"targets":                 explicitTarget,
 			"mode":                    "patch",
 			"tofu_trust_on_first_use": true,
 			"reload_proxy":            true,
@@ -598,7 +612,7 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 		t.Fatalf("unexpected audit top-level fields: actor=%v mutated_count=%v", patchRes.Detail["actor"], patchRes.Detail["mutated_count"])
 	}
 	resolvedTargets, ok := patchRes.Detail["resolved_targets"].([]string)
-	if !ok || len(resolvedTargets) != 1 || resolvedTargets[0] != fmt.Sprintf("%s:%d", host, port) {
+	if !ok || len(resolvedTargets) != 1 || resolvedTargets[0] != explicitTarget {
 		t.Fatalf("unexpected resolved_targets: %+v", patchRes.Detail["resolved_targets"])
 	}
 	targets = patchRes.Detail["targets"].([]sshops.NodeResult)
@@ -628,6 +642,7 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 		DryRun:  false,
 		Config: map[string]any{
 			"credential_id":           credID,
+			"targets":                 explicitTarget,
 			"mode":                    "patch",
 			"tofu_trust_on_first_use": true,
 			"reload_proxy":            true,
@@ -649,6 +664,7 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 		Actor:   "admin-user",
 		Config: map[string]any{
 			"credential_id":           credID,
+			"targets":                 explicitTarget,
 			"mode":                    "restore",
 			"tofu_trust_on_first_use": true,
 			"reload_proxy":            true,
@@ -670,6 +686,7 @@ func TestRunnerEndToEnd_EncryptedKey_DryRun_Patch_Idempotent_Restore_MITM(t *tes
 		DryRun:  false,
 		Config: map[string]any{
 			"credential_id":           credID,
+			"targets":                 explicitTarget,
 			"mode":                    "patch",
 			"tofu_trust_on_first_use": true,
 			"notify_on_change":        true,
@@ -1028,5 +1045,156 @@ func TestRunnerAllWriteTargetsFailedReturnsErrorStatus(t *testing.T) {
 	})
 	if resCheck.Status != "ok" || resCheck.Detail["overall_health"] != sshops.StatusError {
 		t.Fatalf("expected check_only to return status=ok + overall_health=error, got status=%s health=%v", resCheck.Status, resCheck.Detail["overall_health"])
+	}
+}
+
+func TestRunnerWriteModeRequiresExplicitTargetsAndIgnoresCredPort(t *testing.T) {
+	const (
+		pluginToken = "tok-explicit-targets-secret"
+		sshPass     = "ExplicitPass#1"
+		credID      = "cred_556677889900aabb"
+	)
+	node := startMockPVENode(t, "root", sshPass, nil)
+	host, port := node.addr()
+
+	core := startMockCore(t, pluginToken)
+	core.creds[credID] = bridge.CredentialSecret{
+		ID:         credID,
+		Name:       "mutable-hint-cred",
+		Kind:       "ssh_password",
+		TargetHint: fmt.Sprintf("%s:%d", host, port),
+		Username:   "root",
+		Port:       port,
+		Secret:     sshPass,
+	}
+
+	r := &Runner{
+		DefaultAPI:  core.apiURL(),
+		DefaultAuth: pluginToken,
+	}
+
+	// 1. Real write modes (patch / restore with dry_run=false) MUST fail closed when targets is empty,
+	// never falling back to cred.TargetHint or fetching credentials / opening SSH connections.
+	for _, mode := range []string{config.ModePatch, config.ModeRestore} {
+		res := r.Execute(context.Background(), RunRequest{
+			Trigger: "manual",
+			DryRun:  false,
+			Actor:   "admin",
+			Config: map[string]any{
+				"credential_id": credID,
+				"mode":          mode,
+			},
+		})
+		if res.Status != "error" || res.Detail["error_code"] != "explicit_targets_required" {
+			t.Fatalf("mode=%s with empty targets expected explicit_targets_required, got %+v", mode, res)
+		}
+	}
+	core.mu.Lock()
+	fetchesAfterReject := core.credFetches
+	core.mu.Unlock()
+	if fetchesAfterReject != 0 || node.probeCount != 0 || node.writeCount != 0 {
+		t.Fatalf("empty targets write rejection must not fetch cred or connect SSH (fetches=%d probes=%d writes=%d)", fetchesAfterReject, node.probeCount, node.writeCount)
+	}
+
+	// 2. Real write mode with host-only target (no explicit port) MUST bind to standard port 22,
+	// NEVER inheriting mutable cred.Port or cred.TargetHint!
+	// Use a dedicated unreachable loopback IP with short timeout to guarantee port 22 is bound instead of mock port.
+	resPortBound := r.Execute(context.Background(), RunRequest{
+		Trigger: "manual",
+		DryRun:  false,
+		Actor:   "admin",
+		Config: map[string]any{
+			"credential_id":           credID,
+			"targets":                 host, // port omitted -> must resolve to host:22, NOT host:<mockPort>
+			"mode":                    config.ModePatch,
+			"known_host_fingerprints": fmt.Sprintf("%s:%d=%s", host, port, node.fingerprint()),
+			"tofu_trust_on_first_use": false,
+			"timeout_seconds":         2,
+			"notify_on_change":        false,
+		},
+	})
+	resolvedAddrs, ok := resPortBound.Detail["resolved_targets"].([]string)
+	if !ok || len(resolvedAddrs) != 1 || resolvedAddrs[0] != fmt.Sprintf("%s:22", host) {
+		t.Fatalf("write mode host-only target MUST resolve to %s:22 (ignoring cred.Port=%d), got %v", host, port, resolvedAddrs)
+	}
+	if node.probeCount != 0 || node.writeCount != 0 {
+		t.Fatalf("write mode MUST NOT inherit cred.Port=%d to connect to mock node (probes=%d writes=%d)", port, node.probeCount, node.writeCount)
+	}
+
+	// 3. Explicit host:port in targets connects to the explicit port and patches cleanly even if cred.TargetHint/Port changes.
+	core.mu.Lock()
+	core.creds[credID] = bridge.CredentialSecret{
+		ID:         credID,
+		Name:       "mutable-hint-cred",
+		Kind:       "ssh_password",
+		TargetHint: "10.255.255.254:2299",
+		Username:   "root",
+		Port:       2299,
+		Secret:     sshPass,
+	}
+	core.mu.Unlock()
+
+	resExplicit := r.Execute(context.Background(), RunRequest{
+		Trigger: "manual",
+		DryRun:  false,
+		Actor:   "admin",
+		Config: map[string]any{
+			"credential_id":           credID,
+			"targets":                 fmt.Sprintf("%s:%d", host, port),
+			"mode":                    config.ModePatch,
+			"known_host_fingerprints": fmt.Sprintf("%s:%d=%s", host, port, node.fingerprint()),
+			"tofu_trust_on_first_use": false,
+			"notify_on_change":        false,
+		},
+	})
+	if resExplicit.Status != "ok" || resExplicit.Detail["mutated_count"] != 1 || node.writeCount != 1 {
+		t.Fatalf("explicit host:port write mode should succeed regardless of cred.TargetHint/Port, got status=%s detail=%+v", resExplicit.Status, resExplicit.Detail)
+	}
+
+	// 4. Read-only check_only and dry_run=true retain convenience fallback to cred.TargetHint & cred.Port.
+	core.mu.Lock()
+	core.creds[credID] = bridge.CredentialSecret{
+		ID:         credID,
+		Name:       "mutable-hint-cred",
+		Kind:       "ssh_password",
+		TargetHint: host, // host-only hint + cred.Port=port
+		Username:   "root",
+		Port:       port,
+		Secret:     sshPass,
+	}
+	core.mu.Unlock()
+
+	resReadOnly := r.Execute(context.Background(), RunRequest{
+		Trigger: "schedule",
+		DryRun:  false,
+		Config: map[string]any{
+			"credential_id":           credID,
+			"mode":                    config.ModeCheckOnly,
+			"known_host_fingerprints": fmt.Sprintf("%s:%d=%s", host, port, node.fingerprint()),
+			"tofu_trust_on_first_use": false,
+			"notify_on_change":        false,
+		},
+	})
+	if resReadOnly.Status != "ok" {
+		t.Fatalf("check_only should still fall back to cred.TargetHint + cred.Port, got %+v", resReadOnly)
+	}
+	roResolved := resReadOnly.Detail["resolved_targets"].([]string)
+	if len(roResolved) != 1 || roResolved[0] != fmt.Sprintf("%s:%d", host, port) {
+		t.Fatalf("check_only fallback expected %s:%d, got %v", host, port, roResolved)
+	}
+
+	resDryFallback := r.Execute(context.Background(), RunRequest{
+		Trigger: "dry_run",
+		DryRun:  true,
+		Config: map[string]any{
+			"credential_id":           credID,
+			"mode":                    config.ModePatch,
+			"known_host_fingerprints": fmt.Sprintf("%s:%d=%s", host, port, node.fingerprint()),
+			"tofu_trust_on_first_use": false,
+			"notify_on_change":        false,
+		},
+	})
+	if resDryFallback.Status != "ok" {
+		t.Fatalf("dry_run=true patch should still fall back to cred.TargetHint + cred.Port, got %+v", resDryFallback)
 	}
 }

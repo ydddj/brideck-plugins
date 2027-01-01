@@ -56,26 +56,32 @@ const testUpgradedPVEJS = `// proxmox-widget-toolkit 4.3.8 upgraded
 ` + testPVEJS
 
 type mockSSHPVE struct {
-	mu                     sync.Mutex
-	hostSigner             ssh.Signer
-	allowedPub             ssh.PublicKey
-	allowedUser            string
-	allowedPass            string
-	hasPVE                 bool
-	hasPBS                 bool
-	toolkitVer             string
-	jsContent              []byte
-	bakContent             []byte
-	metaContent            []byte
-	reloaded               []string
-	writeCount             int
-	rollbackCount          int
-	blackholeSessionOpen   bool // never reply to NewSession channel open
-	blackholeExecStart     bool // accept session channel, never reply to exec Start
-	driftBeforePatchHook   func(m *mockSSHPVE)
-	corruptReadBackOnce    bool
-	listener               net.Listener
-	closed                 chan struct{}
+	mu                       sync.Mutex
+	hostSigner               ssh.Signer
+	allowedPub               ssh.PublicKey
+	allowedUser              string
+	allowedPass              string
+	hasPVE                   bool
+	hasPBS                   bool
+	toolkitVer               string
+	jsContent                []byte
+	bakContent               []byte
+	metaContent              []byte
+	reloaded                 []string
+	writeCount               int
+	rollbackCount            int
+	blackholeSessionOpen     bool // never reply to NewSession channel open
+	blackholeExecStart       bool // accept session channel, never reply to exec Start
+	driftBeforePatchHook     func(m *mockSSHPVE)
+	afterPatchBeforeReadHook func(m *mockSSHPVE)
+	beforeRollbackHook       func(m *mockSSHPVE)
+	overridePatchStderr      string
+	overridePatchExit        int
+	overrideRestoreStderr    string
+	overrideRestoreExit      int
+	overrideRollbackOut      string
+	listener                 net.Listener
+	closed                   chan struct{}
 }
 
 func startMockSSHPVE(t *testing.T, user, password string, allowedPub ssh.PublicKey) *mockSSHPVE {
@@ -272,11 +278,26 @@ func (m *mockSSHPVE) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, i
 		if m.jsContent == nil {
 			return nil, []byte("No such file"), 1
 		}
-		if m.corruptReadBackOnce {
-			m.corruptReadBackOnce = false
-			return []byte("// corrupted post-swap readback\n"), nil, 0
-		}
 		return append([]byte(nil), m.jsContent...), nil, 0
+
+	case cmdLockedReadVerify:
+		m.mu.Lock()
+		hook := m.afterPatchBeforeReadHook
+		m.afterPatchBeforeReadHook = nil
+		m.mu.Unlock()
+		if hook != nil {
+			hook(m)
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.jsContent == nil {
+			return nil, []byte("No such file"), 1
+		}
+		var buf bytes.Buffer
+		buf.WriteString("TOOLKIT_VER:" + m.toolkitVer + "\n")
+		buf.WriteString("TARGET_SHA:" + patcher.SHA256Hex(m.jsContent) + "\n")
+		buf.Write(m.jsContent)
+		return buf.Bytes(), nil, 0
 
 	case cmdReadBackupJS:
 		m.mu.Lock()
@@ -328,6 +349,9 @@ func (m *mockSSHPVE) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, i
 
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if m.overridePatchExit != 0 {
+			return nil, []byte(m.overridePatchStderr), m.overridePatchExit
+		}
 		curSHA := patcher.SHA256Hex(m.jsContent)
 		if curSHA != expOrig {
 			return nil, []byte(fmt.Sprintf("ERR_SOURCE_DRIFT:%s\n", curSHA)), 21
@@ -341,16 +365,42 @@ func (m *mockSSHPVE) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, i
 	case cmdAtomicRollback:
 		br := bufio.NewReader(stdin)
 		expBak, _ := br.ReadString('\n')
+		expVer, _ := br.ReadString('\n')
+		expBadSHA, _ := br.ReadString('\n')
 		expBak = strings.TrimSpace(expBak)
+		expVer = strings.TrimSpace(expVer)
+		expBadSHA = strings.TrimSpace(expBadSHA)
+
+		m.mu.Lock()
+		hook := m.beforeRollbackHook
+		m.beforeRollbackHook = nil
+		m.mu.Unlock()
+		if hook != nil {
+			hook(m)
+		}
+
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if m.overrideRollbackOut != "" {
+			return []byte(m.overrideRollbackOut), nil, 0
+		}
+		if m.toolkitVer != expVer {
+			return nil, []byte(fmt.Sprintf("ERR_ROLLBACK_TOOLKIT_DRIFT:%s\n", m.toolkitVer)), 25
+		}
+		if curSHA := patcher.SHA256Hex(m.jsContent); curSHA != expBadSHA {
+			return nil, []byte(fmt.Sprintf("ERR_ROLLBACK_TARGET_DRIFT:%s\n", curSHA)), 26
+		}
 		gotBak := patcher.SHA256Hex(m.bakContent)
 		if gotBak != expBak {
 			return nil, []byte(fmt.Sprintf("ERR_BACKUP_SHA:%s\n", gotBak)), 24
 		}
 		m.jsContent = append([]byte(nil), m.bakContent...)
 		m.rollbackCount++
-		return []byte(fmt.Sprintf("OK_ROLLED_BACK:%s\n", patcher.SHA256Hex(m.jsContent))), nil, 0
+		rbSHA := patcher.SHA256Hex(m.jsContent)
+		if rbSHA != expBak {
+			return nil, []byte(fmt.Sprintf("ERR_ROLLBACK_SHA_MISMATCH:%s\n", rbSHA)), 27
+		}
+		return []byte(fmt.Sprintf("OK_ROLLED_BACK:%s\n", rbSHA)), nil, 0
 
 	case cmdAtomicRestore:
 		br := bufio.NewReader(stdin)
@@ -363,6 +413,9 @@ func (m *mockSSHPVE) execCommand(cmd string, stdin io.Reader) ([]byte, []byte, i
 
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if m.overrideRestoreExit != 0 {
+			return nil, []byte(m.overrideRestoreStderr), m.overrideRestoreExit
+		}
 		if m.toolkitVer != expVer {
 			return nil, []byte(fmt.Sprintf("ERR_TOOLKIT_DRIFT:%s\n", m.toolkitVer)), 23
 		}
@@ -715,10 +768,11 @@ func TestOperatorPostWriteVerifyFailureTriggersAutoRollback(t *testing.T) {
 	mock := startMockSSHPVE(t, "root", "pw", nil)
 	origSHA := patcher.SHA256Hex([]byte(testPVEJS))
 
-	// Corrupt the post-swap read-back once so Go-side post-write verification fails and triggers rollback!
-	mock.driftBeforePatchHook = func(m *mockSSHPVE) {
+	// Corrupt proxmoxlib.js on disk right after atomic swap (same toolkit version, unparseable file)
+	// so Go locked post-write verification detects genuine corruption and safely rolls back.
+	mock.afterPatchBeforeReadHook = func(m *mockSSHPVE) {
 		m.mu.Lock()
-		m.corruptReadBackOnce = true
+		m.jsContent = []byte("// corrupted post-swap bytes\n")
 		m.mu.Unlock()
 	}
 
@@ -742,4 +796,251 @@ func TestOperatorPostWriteVerifyFailureTriggersAutoRollback(t *testing.T) {
 	if mock.rollbackCount != 1 || string(mock.jsContent) != testPVEJS || len(mock.reloaded) != 0 {
 		t.Fatalf("expected automatic rollback to restore original JS without reloading proxy (rollbacks=%d reloaded=%v)", mock.rollbackCount, mock.reloaded)
 	}
+}
+
+func TestOperatorConcurrentAptUpgradeAfterPatchNeverRollsBack(t *testing.T) {
+	auth, _ := BuildAuthMethod(bridge.CredentialSecret{Kind: "ssh_password", Secret: "pw"})
+	upgradedSHA := patcher.SHA256Hex([]byte(testUpgradedPVEJS))
+
+	t.Run("toolkit_version_changed", func(t *testing.T) {
+		mock := startMockSSHPVE(t, "root", "pw", nil)
+		mock.afterPatchBeforeReadHook = func(m *mockSSHPVE) {
+			m.mu.Lock()
+			m.toolkitVer = "4.3.8"
+			m.jsContent = []byte(testUpgradedPVEJS)
+			m.mu.Unlock()
+		}
+		host, port := mock.hostPort()
+		target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+
+		res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModePatch,
+			ReloadProxy:   true,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if res.Status != StatusError || res.ErrorCode != "concurrent_package_upgrade" || res.Mutated || res.RolledBack {
+			t.Fatalf("expected concurrent_package_upgrade without rollback, got %+v", res)
+		}
+		if res.AfterSHA256 != upgradedSHA {
+			t.Fatalf("expected after_sha256=%s, got %s", upgradedSHA, res.AfterSHA256)
+		}
+		if mock.rollbackCount != 0 || string(mock.jsContent) != testUpgradedPVEJS || len(mock.reloaded) != 0 {
+			t.Fatalf("MUST preserve upgraded file without rollback (rollbacks=%d reloaded=%v)", mock.rollbackCount, mock.reloaded)
+		}
+	})
+
+	t.Run("unpack_window_valid_proxmoxlib_same_version", func(t *testing.T) {
+		mock := startMockSSHPVE(t, "root", "pw", nil)
+		// dpkg --unpack already wrote the new valid proxmoxlib.js while dpkg-query still reports 4.3.7.
+		mock.afterPatchBeforeReadHook = func(m *mockSSHPVE) {
+			m.mu.Lock()
+			m.jsContent = []byte(testUpgradedPVEJS)
+			m.mu.Unlock()
+		}
+		host, port := mock.hostPort()
+		target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+
+		res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModePatch,
+			ReloadProxy:   true,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if res.Status != StatusError || res.ErrorCode != "concurrent_target_replaced" || res.Mutated || res.RolledBack {
+			t.Fatalf("expected concurrent_target_replaced without rollback, got %+v", res)
+		}
+		if res.AfterSHA256 != upgradedSHA {
+			t.Fatalf("expected after_sha256=%s, got %s", upgradedSHA, res.AfterSHA256)
+		}
+		if mock.rollbackCount != 0 || string(mock.jsContent) != testUpgradedPVEJS || len(mock.reloaded) != 0 {
+			t.Fatalf("MUST preserve valid replaced proxmoxlib.js without rollback (rollbacks=%d)", mock.rollbackCount)
+		}
+	})
+}
+
+func TestOperatorInLockPostVerifyRollbackFailedNeverFalselyReportsRolledBack(t *testing.T) {
+	auth, _ := BuildAuthMethod(bridge.CredentialSecret{Kind: "ssh_password", Secret: "pw"})
+	const (
+		badAfterSHA = "1111111111111111111111111111111111111111111111111111111111111111"
+		wrongRBSHA  = "2222222222222222222222222222222222222222222222222222222222222222"
+	)
+
+	t.Run("patch_in_lock_rollback_failed_token", func(t *testing.T) {
+		mock := startMockSSHPVE(t, "root", "pw", nil)
+		mock.overridePatchExit = 22
+		mock.overridePatchStderr = fmt.Sprintf("ERR_POST_VERIFY_ROLLBACK_FAILED:%s:%s\n", badAfterSHA, wrongRBSHA)
+		host, port := mock.hostPort()
+		target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+
+		res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModePatch,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if res.Status != StatusError || res.ErrorCode != "post_verify_rollback_failed" || res.RolledBack || !res.Mutated {
+			t.Fatalf("expected post_verify_rollback_failed + rolled_back=false + mutated=true, got %+v", res)
+		}
+		if res.AfterSHA256 != wrongRBSHA {
+			t.Fatalf("expected after_sha256=%s, got %s", wrongRBSHA, res.AfterSHA256)
+		}
+	})
+
+	t.Run("patch_in_lock_rolled_back_digest_mismatch_rejected", func(t *testing.T) {
+		mock := startMockSSHPVE(t, "root", "pw", nil)
+		mock.overridePatchExit = 22
+		mock.overridePatchStderr = fmt.Sprintf("ERR_POST_VERIFY_ROLLED_BACK:%s:%s\n", badAfterSHA, wrongRBSHA)
+		host, port := mock.hostPort()
+		target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+
+		res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModePatch,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if res.Status != StatusError || res.ErrorCode != "post_verify_rollback_failed" || res.RolledBack || !res.Mutated {
+			t.Fatalf("digest mismatch MUST NOT report rolled_back=true, got %+v", res)
+		}
+	})
+
+	t.Run("restore_in_lock_rollback_failed_and_digest_mismatch", func(t *testing.T) {
+		mock := startMockSSHPVE(t, "root", "pw", nil)
+		host, port := mock.hostPort()
+		target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+		op := NewOperator()
+
+		// First patch normally to create valid .brideck.bak and .brideck.meta.
+		resPatch := op.ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModePatch,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if resPatch.Status != StatusOK {
+			t.Fatalf("setup patch failed: %+v", resPatch)
+		}
+
+		mock.mu.Lock()
+		mock.overrideRestoreExit = 22
+		mock.overrideRestoreStderr = fmt.Sprintf("ERR_POST_VERIFY_ROLLBACK_FAILED:%s:%s\n", badAfterSHA, wrongRBSHA)
+		mock.mu.Unlock()
+
+		resRestore := op.ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModeRestore,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if resRestore.Status != StatusError || resRestore.ErrorCode != "post_verify_rollback_failed" || resRestore.RolledBack || !resRestore.Mutated {
+			t.Fatalf("expected restore post_verify_rollback_failed + rolled_back=false + mutated=true, got %+v", resRestore)
+		}
+	})
+}
+
+func TestOperatorRollbackLockGuardRefusesConcurrentAptUpgrade(t *testing.T) {
+	auth, _ := BuildAuthMethod(bridge.CredentialSecret{Kind: "ssh_password", Secret: "pw"})
+	upgradedSHA := patcher.SHA256Hex([]byte(testUpgradedPVEJS))
+
+	t.Run("toolkit_version_drifts_before_rollback_lock", func(t *testing.T) {
+		mock := startMockSSHPVE(t, "root", "pw", nil)
+		mock.afterPatchBeforeReadHook = func(m *mockSSHPVE) {
+			m.mu.Lock()
+			m.jsContent = []byte("// corrupted during read-back\n")
+			m.mu.Unlock()
+		}
+		mock.beforeRollbackHook = func(m *mockSSHPVE) {
+			m.mu.Lock()
+			m.toolkitVer = "4.3.8"
+			m.jsContent = []byte(testUpgradedPVEJS)
+			m.mu.Unlock()
+		}
+		host, port := mock.hostPort()
+		target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+
+		res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModePatch,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if res.Status != StatusError || res.ErrorCode != "concurrent_package_upgrade" || res.RolledBack || res.Mutated {
+			t.Fatalf("expected concurrent_package_upgrade refusing rollback, got %+v", res)
+		}
+		if mock.rollbackCount != 0 || string(mock.jsContent) != testUpgradedPVEJS {
+			t.Fatalf("rollback lock guard MUST preserve upgraded file (rollbacks=%d)", mock.rollbackCount)
+		}
+	})
+
+	t.Run("target_sha_drifts_before_rollback_lock", func(t *testing.T) {
+		mock := startMockSSHPVE(t, "root", "pw", nil)
+		mock.afterPatchBeforeReadHook = func(m *mockSSHPVE) {
+			m.mu.Lock()
+			m.jsContent = []byte("// corrupted during read-back\n")
+			m.mu.Unlock()
+		}
+		mock.beforeRollbackHook = func(m *mockSSHPVE) {
+			m.mu.Lock()
+			m.jsContent = []byte(testUpgradedPVEJS)
+			m.mu.Unlock()
+		}
+		host, port := mock.hostPort()
+		target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+
+		res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModePatch,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if res.Status != StatusError || res.ErrorCode != "concurrent_target_replaced" || res.RolledBack || res.Mutated {
+			t.Fatalf("expected concurrent_target_replaced refusing rollback, got %+v", res)
+		}
+		if res.AfterSHA256 != upgradedSHA || mock.rollbackCount != 0 || string(mock.jsContent) != testUpgradedPVEJS {
+			t.Fatalf("rollback target guard MUST preserve replaced file (after=%s rollbacks=%d)", res.AfterSHA256, mock.rollbackCount)
+		}
+	})
+
+	t.Run("empty_ok_rolled_back_token_not_treated_as_success", func(t *testing.T) {
+		mock := startMockSSHPVE(t, "root", "pw", nil)
+		mock.afterPatchBeforeReadHook = func(m *mockSSHPVE) {
+			m.mu.Lock()
+			m.jsContent = []byte("// corrupted during read-back\n")
+			m.mu.Unlock()
+		}
+		mock.overrideRollbackOut = "OK_ROLLED_BACK:\n"
+		host, port := mock.hostPort()
+		target := config.ResolvedTarget{Host: host, Port: port, Address: fmt.Sprintf("%s:%d", host, port)}
+
+		res := NewOperator().ExecuteTarget(context.Background(), ExecuteOptions{
+			Target:        target,
+			Username:      "root",
+			Auth:          auth,
+			Mode:          config.ModePatch,
+			Timeout:       5 * time.Second,
+			HostKeyPolicy: HostKeyPolicy{ExpectedFingerprint: mock.fingerprint()},
+		})
+		if res.Status != StatusError || res.ErrorCode != "post_verify_rollback_failed" || res.RolledBack || !res.Mutated {
+			t.Fatalf("empty OK_ROLLED_BACK token MUST fail closed as post_verify_rollback_failed, got %+v", res)
+		}
+	})
 }

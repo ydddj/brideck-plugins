@@ -106,16 +106,45 @@ mv -f "$TMP_JS" "$TARGET"
 
 AFTER_SHA="$(sha256sum "$TARGET" | awk '{print $1}')"
 if [ "$AFTER_SHA" != "$EXP_PATCH_SHA" ]; then
+  RB_OK=0
   RB_TMP="$(mktemp "$DIR/.proxmoxlib.js.brideck.rb.XXXXXX")"
-  cp -p "$BAK" "$RB_TMP" && mv -f "$RB_TMP" "$TARGET" || rm -f "$RB_TMP"
+  if cp -p "$BAK" "$RB_TMP" && mv -f "$RB_TMP" "$TARGET"; then
+    RB_OK=1
+  else
+    rm -f "$RB_TMP"
+  fi
   RB_SHA="$(sha256sum "$TARGET" | awk '{print $1}' || true)"
-  echo "ERR_POST_VERIFY_ROLLED_BACK:$AFTER_SHA:$RB_SHA" >&2
+  if [ "$RB_OK" = "1" ] && [ "$RB_SHA" = "$EXP_ORIG_SHA" ]; then
+    echo "ERR_POST_VERIFY_ROLLED_BACK:$AFTER_SHA:$RB_SHA" >&2
+  else
+    echo "ERR_POST_VERIFY_ROLLBACK_FAILED:$AFTER_SHA:$RB_SHA" >&2
+  fi
   exit 22
 fi
 printf 'OK_PATCHED:%s\n' "$AFTER_SHA"`
 
-	// cmdAtomicRollback restores proxmoxlib.js from .brideck.bak under the node flock using mktemp.
-	// Stdin line 1: expected backup SHA-256.
+	// cmdLockedReadVerify acquires the node flock and atomically reads the current
+	// proxmox-widget-toolkit version, proxmoxlib.js SHA-256, and exact raw file bytes.
+	cmdLockedReadVerify = `set -eu
+DIR=/usr/share/javascript/proxmox-widget-toolkit
+TARGET="$DIR/proxmoxlib.js"
+LOCK="$DIR/.proxmoxlib.js.brideck.lock"
+
+exec 9>"$LOCK"
+flock -w 10 9
+
+CUR_VER="$(dpkg-query -W -f='${Version}' proxmox-widget-toolkit 2>/dev/null || true)"
+CUR_SHA="$(sha256sum "$TARGET" | awk '{print $1}')"
+printf 'TOOLKIT_VER:%s\nTARGET_SHA:%s\n' "$CUR_VER" "$CUR_SHA"
+cat "$TARGET"`
+
+	// cmdAtomicRollback restores proxmoxlib.js from .brideck.bak under the node flock using mktemp,
+	// after triple-verifying that neither proxmox-widget-toolkit nor the observed bad target drifted
+	// (preventing stale rollback from overwriting a concurrent apt upgrade) and verifying the post-rollback SHA-256.
+	// Stdin:
+	//   Line 1: expected backup SHA-256
+	//   Line 2: expected installed proxmox-widget-toolkit version
+	//   Line 3: expected observed corrupted target SHA-256
 	cmdAtomicRollback = `set -eu
 DIR=/usr/share/javascript/proxmox-widget-toolkit
 TARGET="$DIR/proxmoxlib.js"
@@ -123,6 +152,9 @@ BAK="$DIR/proxmoxlib.js.brideck.bak"
 LOCK="$DIR/.proxmoxlib.js.brideck.lock"
 
 IFS= read -r EXP_BAK_SHA
+IFS= read -r EXP_TOOLKIT_VER
+IFS= read -r EXP_OBSERVED_BAD_SHA
+
 TMP_RB="$(mktemp "$DIR/.proxmoxlib.js.brideck.rb.XXXXXX")"
 cleanup() { rm -f "$TMP_RB"; }
 trap cleanup EXIT
@@ -130,6 +162,16 @@ trap cleanup EXIT
 exec 9>"$LOCK"
 flock -w 10 9
 
+CUR_VER="$(dpkg-query -W -f='${Version}' proxmox-widget-toolkit 2>/dev/null || true)"
+if [ "$CUR_VER" != "$EXP_TOOLKIT_VER" ]; then
+  echo "ERR_ROLLBACK_TOOLKIT_DRIFT:$CUR_VER" >&2
+  exit 25
+fi
+CUR_SHA="$(sha256sum "$TARGET" | awk '{print $1}')"
+if [ "$CUR_SHA" != "$EXP_OBSERVED_BAD_SHA" ]; then
+  echo "ERR_ROLLBACK_TARGET_DRIFT:$CUR_SHA" >&2
+  exit 26
+fi
 BAK_SHA="$(sha256sum "$BAK" | awk '{print $1}')"
 if [ "$BAK_SHA" != "$EXP_BAK_SHA" ]; then
   echo "ERR_BACKUP_SHA:$BAK_SHA" >&2
@@ -138,6 +180,10 @@ fi
 cp -p "$BAK" "$TMP_RB"
 mv -f "$TMP_RB" "$TARGET"
 RB_SHA="$(sha256sum "$TARGET" | awk '{print $1}')"
+if [ "$RB_SHA" != "$EXP_BAK_SHA" ]; then
+  echo "ERR_ROLLBACK_SHA_MISMATCH:$RB_SHA" >&2
+  exit 27
+fi
 printf 'OK_ROLLED_BACK:%s\n' "$RB_SHA"`
 
 	// cmdAtomicRestore restores proxmoxlib.js from .brideck.bak under node flock after re-verifying
@@ -187,9 +233,16 @@ mv -f "$TMP_RESTORE" "$TARGET"
 
 AFTER_SHA="$(sha256sum "$TARGET" | awk '{print $1}')"
 if [ "$AFTER_SHA" != "$EXP_BAK_SHA" ]; then
-  mv -f "$TMP_PRE" "$TARGET" || true
+  RB_OK=0
+  if mv -f "$TMP_PRE" "$TARGET"; then
+    RB_OK=1
+  fi
   RB_SHA="$(sha256sum "$TARGET" | awk '{print $1}' || true)"
-  echo "ERR_POST_VERIFY_ROLLED_BACK:$AFTER_SHA:$RB_SHA" >&2
+  if [ "$RB_OK" = "1" ] && [ "$RB_SHA" = "$EXP_CUR_SHA" ]; then
+    echo "ERR_POST_VERIFY_ROLLED_BACK:$AFTER_SHA:$RB_SHA" >&2
+  else
+    echo "ERR_POST_VERIFY_ROLLBACK_FAILED:$AFTER_SHA:$RB_SHA" >&2
+  fi
   exit 22
 fi
 printf 'OK_RESTORED:%s\n' "$AFTER_SHA"`
@@ -717,9 +770,10 @@ func (o *Operator) executeRestore(ctx context.Context, client *ssh.Client, probe
 	if err != nil {
 		res.Status = StatusError
 		res.Action = "failed"
-		errCode, afterSHA, rolledBack, detailMsg := parseRemoteMutationError(string(stderrBytes), ctx, "restore_write_failed", err)
+		errCode, afterSHA, rolledBack, mutated, detailMsg := parseRemoteMutationError(string(stderrBytes), ctx, beforeSHA, "restore_write_failed", err)
 		res.ErrorCode = errCode
 		res.RolledBack = rolledBack
+		res.Mutated = mutated
 		if afterSHA != "" {
 			res.AfterSHA256 = afterSHA
 		}
@@ -801,27 +855,32 @@ func applyPatchAtomically(ctx context.Context, client *ssh.Client, toolkitVersio
 
 	_, stderrBytes, err := runSSHCommand(ctx, client, cmdAtomicPatch, &stdinBuf, MaxProbeOutBytes)
 	if err != nil {
-		errCode, afterSHA, rolledBack, detailMsg := parseRemoteMutationError(string(stderrBytes), ctx, "patch_write_failed", err)
+		errCode, afterSHA, rolledBack, mutated, detailMsg := parseRemoteMutationError(string(stderrBytes), ctx, analysis.OriginalSHA256, "patch_write_failed", err)
 		return patchOutcome{
-			mutated:       false,
+			mutated:       mutated,
 			rolledBack:    rolledBack,
-			backupWritten: rolledBack,
+			backupWritten: rolledBack || mutated,
 			afterSHA256:   afterSHA,
 			errorCode:     errCode,
 			err:           errors.New(detailMsg),
 		}
 	}
 
-	// Post-swap read-back structural + SHA-256 verification in Go memory.
-	readBack, _, readErr := runSSHCommand(ctx, client, cmdReadTargetJS, nil, MaxJSBytes)
-	var verifyErr error
-	var observedAfter string
+	// Locked post-swap read-back: atomically inspect current toolkit version + target SHA-256 + bytes
+	// under the node flock so a concurrent apt upgrade is never mistaken for corruption and overwritten.
+	curVer, observedAfter, readBack, readErr := readTargetUnderLock(ctx, client)
 	if readErr != nil {
-		verifyErr = fmt.Errorf("failed to read back patched proxmoxlib.js: %w", readErr)
-	} else {
-		observedAfter = patcher.SHA256Hex(readBack)
-		verifyErr = patcher.ValidatePatched(readBack, analysis.PatchedSHA256)
+		return patchOutcome{
+			mutated:       true,
+			rolledBack:    false,
+			backupWritten: true,
+			afterSHA256:   observedAfter,
+			errorCode:     classifySSHError(ctx, "post_verify_read_failed"),
+			err:           fmt.Errorf("failed to read back patched proxmoxlib.js under lock (skipping blind rollback to avoid overwriting concurrent changes): %w", readErr),
+		}
 	}
+
+	verifyErr := patcher.ValidatePatched(readBack, analysis.PatchedSHA256)
 	if verifyErr == nil {
 		return patchOutcome{
 			mutated:       true,
@@ -830,69 +889,192 @@ func applyPatchAtomically(ctx context.Context, client *ssh.Client, toolkitVersio
 		}
 	}
 
-	// Post-swap verification failed: immediately attempt locked atomic rollback from backup!
-	rbOut, _, rbErr := runSSHCommand(ctx, client, cmdAtomicRollback, strings.NewReader(analysis.OriginalSHA256+"\n"), MaxProbeOutBytes)
-	if rbErr == nil {
-		rbSHA := extractPrefixedToken(string(rbOut), "OK_ROLLED_BACK:")
-		if rbSHA == "" {
-			rbSHA = analysis.OriginalSHA256
+	// 1) Concurrent apt upgrade detected via toolkit version change -> NEVER roll back; preserve upgraded file!
+	if curVer != toolkitVersion {
+		return patchOutcome{
+			mutated:       false,
+			rolledBack:    false,
+			backupWritten: true,
+			afterSHA256:   observedAfter,
+			errorCode:     "concurrent_package_upgrade",
+			err:           fmt.Errorf("concurrent proxmox-widget-toolkit upgrade detected during post-write verify (before=%q, now=%q); preserved upgraded file without rollback", toolkitVersion, curVer),
 		}
-		if rbSHA == analysis.OriginalSHA256 {
+	}
+
+	// 2) Concurrent unpack/replacement window (dpkg --unpack replaced proxmoxlib.js before updating dpkg status):
+	// if readBack still parses as a valid Proxmox file, NEVER overwrite it with an older backup!
+	recheck := patcher.Analyze(readBack)
+	if recheck.Status == patcher.StatusUnpatched || recheck.Status == patcher.StatusAlreadyPatched {
+		return patchOutcome{
+			mutated:       false,
+			rolledBack:    false,
+			backupWritten: true,
+			afterSHA256:   observedAfter,
+			errorCode:     "concurrent_target_replaced",
+			err:           fmt.Errorf("proxmoxlib.js was concurrently replaced with another valid Proxmox file (status=%s, sha256=%s); preserved current file without rollback", recheck.Status, observedAfter),
+		}
+	}
+
+	// 3) Version unchanged AND file is genuinely corrupted/unparseable: attempt triple-guarded locked rollback.
+	var rbStdin bytes.Buffer
+	rbStdin.WriteString(analysis.OriginalSHA256)
+	rbStdin.WriteByte('\n')
+	rbStdin.WriteString(toolkitVersion)
+	rbStdin.WriteByte('\n')
+	rbStdin.WriteString(observedAfter)
+	rbStdin.WriteByte('\n')
+
+	rbOut, rbStderr, rbErr := runSSHCommand(ctx, client, cmdAtomicRollback, &rbStdin, MaxProbeOutBytes)
+	if rbErr != nil {
+		rbErrStr := string(rbStderr)
+		if tok := extractPrefixedToken(rbErrStr, "ERR_ROLLBACK_TOOLKIT_DRIFT:"); tok != "" {
 			return patchOutcome{
 				mutated:       false,
-				rolledBack:    true,
+				rolledBack:    false,
 				backupWritten: true,
-				afterSHA256:   rbSHA,
-				errorCode:     "post_verify_rolled_back",
-				err:           fmt.Errorf("post-write verification failed (%v); automatically rolled back to original backup (%s)", verifyErr, rbSHA),
+				afterSHA256:   observedAfter,
+				errorCode:     "concurrent_package_upgrade",
+				err:           fmt.Errorf("concurrent proxmox-widget-toolkit upgrade detected before rollback lock (before=%q, now=%q); refused rollback and preserved upgraded file", toolkitVersion, tok),
+			}
+		}
+		if tok := extractPrefixedToken(rbErrStr, "ERR_ROLLBACK_TARGET_DRIFT:"); tok != "" {
+			return patchOutcome{
+				mutated:       false,
+				rolledBack:    false,
+				backupWritten: true,
+				afterSHA256:   tok,
+				errorCode:     "concurrent_target_replaced",
+				err:           fmt.Errorf("proxmoxlib.js changed before rollback lock (expected bad=%s, now=%s); refused rollback and preserved current file", observedAfter, tok),
+			}
+		}
+		if tok := extractPrefixedToken(rbErrStr, "ERR_ROLLBACK_SHA_MISMATCH:"); tok != "" {
+			return patchOutcome{
+				mutated:       true,
+				rolledBack:    false,
+				backupWritten: true,
+				afterSHA256:   tok,
+				errorCode:     "post_verify_rollback_failed",
+				err:           fmt.Errorf("post-write verification failed (%v) and rollback verification SHA-256 mismatch (got %s, expected %s)", verifyErr, tok, analysis.OriginalSHA256),
 			}
 		}
 		return patchOutcome{
 			mutated:       true,
 			rolledBack:    false,
 			backupWritten: true,
-			afterSHA256:   rbSHA,
+			afterSHA256:   observedAfter,
 			errorCode:     "post_verify_rollback_failed",
-			err:           fmt.Errorf("post-write verification failed (%v) and rollback SHA mismatch (got %s)", verifyErr, rbSHA),
+			err:           fmt.Errorf("post-write verification failed (%v) and automatic rollback failed (%v)", verifyErr, rbErr),
 		}
 	}
 
+	rbSHA := extractPrefixedToken(string(rbOut), "OK_ROLLED_BACK:")
+	if rbSHA != "" && rbSHA == analysis.OriginalSHA256 {
+		return patchOutcome{
+			mutated:       false,
+			rolledBack:    true,
+			backupWritten: true,
+			afterSHA256:   rbSHA,
+			errorCode:     "post_verify_rolled_back",
+			err:           fmt.Errorf("post-write verification failed (%v); automatically rolled back to original backup (%s)", verifyErr, rbSHA),
+		}
+	}
+	afterReport := rbSHA
+	if afterReport == "" {
+		afterReport = observedAfter
+	}
 	return patchOutcome{
 		mutated:       true,
 		rolledBack:    false,
 		backupWritten: true,
-		afterSHA256:   observedAfter,
+		afterSHA256:   afterReport,
 		errorCode:     "post_verify_rollback_failed",
-		err:           fmt.Errorf("post-write verification failed (%v) and automatic rollback failed (%v)", verifyErr, rbErr),
+		err:           fmt.Errorf("post-write verification failed (%v) and rollback did not confirm original SHA-256 (got %q, expected %s)", verifyErr, rbSHA, analysis.OriginalSHA256),
 	}
 }
 
-func parseRemoteMutationError(stderrStr string, ctx context.Context, fallbackCode string, rawErr error) (string, string, bool, string) {
+func readTargetUnderLock(ctx context.Context, client *ssh.Client) (string, string, []byte, error) {
+	out, _, err := runSSHCommand(ctx, client, cmdLockedReadVerify, nil, MaxJSBytes+1024)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return parseLockedReadVerify(out)
+}
+
+func parseLockedReadVerify(out []byte) (string, string, []byte, error) {
+	nl1 := bytes.IndexByte(out, '\n')
+	if nl1 < 0 {
+		return "", "", nil, errors.New("malformed locked read-back header (missing TOOLKIT_VER)")
+	}
+	line1 := strings.TrimSuffix(string(out[:nl1]), "\r")
+	if !strings.HasPrefix(line1, "TOOLKIT_VER:") {
+		return "", "", nil, errors.New("malformed locked read-back header (unexpected line 1)")
+	}
+	toolkitVer := strings.TrimSpace(strings.TrimPrefix(line1, "TOOLKIT_VER:"))
+
+	rest := out[nl1+1:]
+	nl2 := bytes.IndexByte(rest, '\n')
+	if nl2 < 0 {
+		return "", "", nil, errors.New("malformed locked read-back header (missing TARGET_SHA)")
+	}
+	line2 := strings.TrimSuffix(string(rest[:nl2]), "\r")
+	if !strings.HasPrefix(line2, "TARGET_SHA:") {
+		return "", "", nil, errors.New("malformed locked read-back header (unexpected line 2)")
+	}
+	reportedSHA := strings.TrimSpace(strings.TrimPrefix(line2, "TARGET_SHA:"))
+	body := rest[nl2+1:]
+	actualSHA := patcher.SHA256Hex(body)
+	if reportedSHA != "" && actualSHA != reportedSHA {
+		return toolkitVer, actualSHA, body, fmt.Errorf("locked read-back SHA-256 mismatch (header=%s, stream=%s)", reportedSHA, actualSHA)
+	}
+	return toolkitVer, actualSHA, body, nil
+}
+
+func parseRemoteMutationError(stderrStr string, ctx context.Context, expectedRollbackSHA, fallbackCode string, rawErr error) (string, string, bool, bool, string) {
 	if tok := extractPrefixedToken(stderrStr, "ERR_SOURCE_DRIFT:"); tok != "" {
-		return "source_file_drifted", tok, false, fmt.Sprintf("target proxmoxlib.js changed on disk before swap (current sha256=%s, possible concurrent apt upgrade); aborted without modifying target", tok)
+		return "source_file_drifted", tok, false, false, fmt.Sprintf("target proxmoxlib.js changed on disk before swap (current sha256=%s, possible concurrent apt upgrade); aborted without modifying target", tok)
 	}
 	if tok := extractPrefixedToken(stderrStr, "ERR_TOOLKIT_DRIFT:"); tok != "" {
-		return "backup_version_mismatch", "", false, fmt.Sprintf("proxmox-widget-toolkit version changed under lock (current=%s); aborted restore", tok)
+		return "backup_version_mismatch", "", false, false, fmt.Sprintf("proxmox-widget-toolkit version changed under lock (current=%s); aborted restore", tok)
 	}
 	if tok := extractPrefixedToken(stderrStr, "ERR_BACKUP_SHA:"); tok != "" {
-		return "backup_invalid", "", false, fmt.Sprintf("backup file SHA-256 changed under lock (current=%s); aborted", tok)
+		return "backup_invalid", "", false, false, fmt.Sprintf("backup file SHA-256 changed under lock (current=%s); aborted", tok)
+	}
+	if tok := extractPrefixedToken(stderrStr, "ERR_POST_VERIFY_ROLLBACK_FAILED:"); tok != "" {
+		parts := strings.SplitN(tok, ":", 2)
+		afterBad := parts[0]
+		rbSHA := ""
+		if len(parts) == 2 {
+			rbSHA = strings.TrimSpace(parts[1])
+		}
+		observed := rbSHA
+		if observed == "" {
+			observed = afterBad
+		}
+		return "post_verify_rollback_failed", observed, false, true, fmt.Sprintf("post-swap SHA-256 verification failed (observed=%s) and locked rollback failed (current=%s, expected=%s)", afterBad, rbSHA, expectedRollbackSHA)
 	}
 	if tok := extractPrefixedToken(stderrStr, "ERR_POST_VERIFY_ROLLED_BACK:"); tok != "" {
 		parts := strings.SplitN(tok, ":", 2)
 		afterBad := parts[0]
 		rbSHA := ""
 		if len(parts) == 2 {
-			rbSHA = parts[1]
+			rbSHA = strings.TrimSpace(parts[1])
 		}
-		return "post_verify_rolled_back", rbSHA, true, fmt.Sprintf("post-swap SHA-256 verification failed (observed=%s); rolled back under lock (current=%s)", afterBad, rbSHA)
+		if expectedRollbackSHA != "" && rbSHA != "" && rbSHA == expectedRollbackSHA {
+			return "post_verify_rolled_back", rbSHA, true, false, fmt.Sprintf("post-swap SHA-256 verification failed (observed=%s); rolled back under lock and verified original SHA-256 (%s)", afterBad, rbSHA)
+		}
+		observed := rbSHA
+		if observed == "" {
+			observed = afterBad
+		}
+		return "post_verify_rollback_failed", observed, false, true, fmt.Sprintf("post-swap SHA-256 verification failed (observed=%s) and locked rollback SHA-256 mismatch (got=%q, expected=%s)", afterBad, rbSHA, expectedRollbackSHA)
 	}
 	if tok := extractPrefixedToken(stderrStr, "ERR_STAGE_LEN:"); tok != "" {
-		return "stage_verify_failed", "", false, fmt.Sprintf("staged byte count mismatch (written=%s)", tok)
+		return "stage_verify_failed", "", false, false, fmt.Sprintf("staged byte count mismatch (written=%s)", tok)
 	}
 	if tok := extractPrefixedToken(stderrStr, "ERR_STAGE_SHA:"); tok != "" {
-		return "stage_verify_failed", "", false, fmt.Sprintf("staged SHA-256 mismatch (got=%s)", tok)
+		return "stage_verify_failed", "", false, false, fmt.Sprintf("staged SHA-256 mismatch (got=%s)", tok)
 	}
-	return classifySSHError(ctx, fallbackCode), "", false, rawErr.Error()
+	return classifySSHError(ctx, fallbackCode), "", false, false, rawErr.Error()
 }
 
 func extractPrefixedToken(text, prefix string) string {

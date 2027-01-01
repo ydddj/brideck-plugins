@@ -16,7 +16,8 @@
 3. **纯 Go 内存 JS 精准补丁引擎（抗 apt 升级自愈、幂等、可逆、零 shell 注入）**：
    - 目标文件路径代码硬编码白名单：`/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js`（零用户输入拼接进远端命令）；
    - 读取原文到插件 Go 内存（上限 2 MiB），校验 `checked_command`、`gettext('No valid subscription')` 锚点及配对 `else { ... orig_cmd() ... }` 分支；已含幂等标记 `/* brideck:pve-nag-guard */` 或已被外部去除时幂等跳过；无法匹配预期结构时 **Fail-Closed** 返回 `pattern_unmatched`，绝不盲改破坏 WebUI；
-   - 写入阶段采用「`flock` 节点级串行锁 -> 持锁复核原文件 SHA-256 防 `apt upgrade` 并发漂移 -> `mktemp` 唯一临时文件原子备份 `.brideck.bak` 与伴生版本元数据 `.brideck.meta` -> 原子 `mv` 替换 -> 回读 SHA-256 与结构校验（失败自动持锁回滚原文件）」流程，并在 `reload_proxy: true` 时平滑重载检测到的 `pveproxy` / `proxmox-backup-proxy`；
+   - 写入阶段采用「`flock` 节点级串行锁 -> 持锁复核原文件 SHA-256 防 `apt upgrade` 并发漂移 -> `mktemp` 唯一临时文件原子备份 `.brideck.bak` 与伴生版本元数据 `.brideck.meta` -> 原子 `mv` 替换 -> `flock` 锁内原子回读工具包版本与内容复核」流程；若回读发现 `proxmox-widget-toolkit` 版本变化或已换入合法新版 `proxmoxlib.js`，严禁触发旧备份回滚并完整保留新文件；仅当版本未变且文件确为损坏时才触发持锁三重校验回滚并严格核验原摘要；
+   - 写模式（`patch` / `restore` 且 `dry_run=false`）强制要求在插件配置 `targets` 中显式指定目标节点（非 22 端口须写 `host:port`，未写端口固定为 `22`），严禁隐式回退可变的 M19 凭据 `target_hint` 或 `port`（`check_only` 与 `dry_run` 只读预检保留回退便利）；
    - `restore` 模式严格校验 `.brideck.meta` 中的 `package_version` 与当前已安装 `proxmox-widget-toolkit` 版本完全一致，版本不匹配或元数据缺失立即 Fail-Closed 拒绝还原；定时触发（`trigger=schedule`）严禁执行 `restore` 模式。
 4. **严格 `dry_run` 零副作用与 SSRF 防线**：
    - `dry_run: true` 仅执行只读探测与补丁预演判定，**严禁修改远端文件、严禁重启服务、严禁写入 KV（含 TOFU 键）、严禁发送通知**；
@@ -29,7 +30,7 @@
 | 字段 Key | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `credential_id` | `string` (`format: credential_ref`) | 必填 | BriDeck M19 凭据 ID（`cred_<16hex>`，须为 `ssh_key` 或 `ssh_password` 且已授权本插件） |
-| `targets` | `string` | 空 | 逗号/换行分隔的 `host` 或 `host:port`（含 `[::1]:22`），上限 16 个；留空时自动回退使用凭据 `target_hint` |
+| `targets` | `string` | 空 | 逗号/换行分隔的 `host` 或 `host:port`（含 `[::1]:22`），上限 16 个；写模式（`patch`/`restore` 非 `dry_run`）必须显式填写且未写端口固定按 `22` 连接（非 22 端口须写 `host:port`），严禁回退凭据 `target_hint`/`port`；仅 `check_only` 或 `dry_run` 留空时回退凭据 `target_hint`/`port` |
 | `mode` | `select` | `check_only` | `check_only`（默认，仅巡检告警不写远端）/ `patch`（检测并自动去弹窗）/ `restore`（从 `.brideck.bak` 还原，仅限手动二次确认触发，严禁 `schedule` 定时执行） |
 | `reload_proxy` | `bool` | `true` | 补丁写入或还原后自动执行 `systemctl reload-or-restart pveproxy` / `proxmox-backup-proxy` |
 | `known_host_fingerprints` | `string` | 空 | 可选显式指纹白名单（`host:port=SHA256:...` 或 `host=SHA256:...`，逗号/换行分隔） |

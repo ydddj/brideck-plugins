@@ -43,6 +43,16 @@ func SHA256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Analyze inspects proxmoxlib.js in memory without returning a patch payload.
+// StatusUnpatched and StatusAlreadyPatched indicate a valid, uncorrupted Proxmox file;
+// StatusPatternUnmatched indicates a corrupted or unrecognized file.
+func Analyze(raw []byte) Result {
+	res := AnalyzeAndPatch(raw)
+	res.PatchedBytes = nil
+	res.PatchedSHA256 = ""
+	return res
+}
+
 // AnalyzeAndPatch inspects proxmoxlib.js in memory and produces a safe, idempotent
 // patch for Proxmox VE (7/8/9) and Proxmox Backup Server (2/3/4) subscription popups.
 // If the structure does not match expected Proxmox patterns, it fails closed with

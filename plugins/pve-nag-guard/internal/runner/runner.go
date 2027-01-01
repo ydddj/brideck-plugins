@@ -150,6 +150,15 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		return errorResult(msg, "schedule_restore_forbidden", msg, cfg.Mode, cfg.CredentialID)
 	}
 
+	// #1219-R1-004 (defense in depth): real write modes (patch/restore with !dry_run) MUST explicitly
+	// bind target hosts (and non-22 ports) in plugin config.targets, never falling back to mutable M19
+	// credential target_hint or credential default port.
+	isRealWrite := !req.DryRun && (cfg.Mode == config.ModePatch || cfg.Mode == config.ModeRestore)
+	if isRealWrite && len(cfg.Targets) == 0 {
+		msg := "写模式（patch/restore 且非 dry_run）必须在插件配置 targets 中显式指定目标节点（非 22 端口须写 host:port），严禁回退使用可变的 M19 凭据 target_hint"
+		return errorResult(msg, "explicit_targets_required", msg, cfg.Mode, cfg.CredentialID)
+	}
+
 	client, skipReason, clientErr := r.resolveBridge(req)
 	if skipReason != "" {
 		msg := "缺少插件回调令牌（BRIDECK_PLUGIN_TOKEN），无法调用 M19 凭据库（credentials:read）"
@@ -189,7 +198,12 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	}
 
 	rawTargets := cfg.Targets
-	if len(rawTargets) == 0 {
+	defaultPort := credPort
+	if isRealWrite {
+		// Real write mode strictly binds unspecified ports to standard port 22, never inheriting
+		// mutable M19 credential port overrides.
+		defaultPort = config.DefaultSSHPort
+	} else if len(rawTargets) == 0 {
 		if credHint == "" {
 			msg := "未指定 targets 且所选 M19 凭据未配置 target_hint"
 			return errorResult(msg, "missing_targets", msg, cfg.Mode, cfg.CredentialID)
@@ -201,7 +215,7 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 		}
 		rawTargets = parsedHint
 	}
-	targets := config.ResolveTargets(rawTargets, credPort)
+	targets := config.ResolveTargets(rawTargets, defaultPort)
 
 	probeCtx, probeCancel := deriveProbeContext(ctx, req.DryRun)
 	plans := r.deduplicateResolvedTargets(probeCtx, targets)

@@ -31,11 +31,11 @@
     },
     {
       "key": "targets",
-      "label": "目标节点列表（可选）",
+      "label": "目标节点列表（写模式必填）",
       "type": "string",
       "required": false,
       "placeholder": "10.1.1.10, pve2.lan:2222",
-      "help": "逗号或换行分隔，仅允许 host 或 host:port（含 [::1]:22），最多 16 个目标，严禁 userinfo 或路径；留空时自动使用所选凭据的 target_hint"
+      "help": "逗号或换行分隔，仅允许 host 或 host:port（含 [::1]:22），最多 16 个目标，严禁 userinfo 或路径；写模式（patch/restore 非 dry_run）必须显式填写且未写端口固定按 22 端口连接（非 22 端口须写 host:port），严禁回退凭据 target_hint/port；仅 check_only 或 dry_run 预检留空时回退凭据 target_hint 与默认端口"
     },
     {
       "key": "mode",
