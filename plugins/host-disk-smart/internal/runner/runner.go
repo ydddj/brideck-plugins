@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -361,9 +362,26 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 }
 
 type pendingNotification struct {
-	targetKey  string
-	isRecovery bool
-	msg        bridge.NotifyMessage
+	targetKey         string
+	isRecovery        bool
+	unconfirmedChange bool
+	lastNotifiedAt    int64
+	msg               bridge.NotifyMessage
+}
+
+// sortPendingNotifications prevents starvation under per-minute rate limits or tight
+// notification budgets when multiple targets become eligible in the same run:
+//  1. Unconfirmed changes (first alert, escalation/state change, pending recovery, or
+//     previous delivery failure) strictly outrank cooldown-elapsed periodic reminders.
+//  2. Within the same priority tier, targets with older LastNotifiedAt (zero/never
+//     notified first) are sent earlier; ties keep the configured target order.
+func sortPendingNotifications(pending []pendingNotification) {
+	sort.SliceStable(pending, func(i, j int) bool {
+		if pending[i].unconfirmedChange != pending[j].unconfirmedChange {
+			return pending[i].unconfirmedChange
+		}
+		return pending[i].lastNotifiedAt < pending[j].lastNotifiedAt
+	})
 }
 
 func (r *Runner) runCallbacks(
@@ -399,8 +417,10 @@ func (r *Runner) runCallbacks(
 			if res.Status == sshops.StatusOK {
 				if effNotifiedStatus != "" && effNotifiedStatus != sshops.StatusOK {
 					pending = append(pending, pendingNotification{
-						targetKey:  key,
-						isRecovery: true,
+						targetKey:         key,
+						isRecovery:        true,
+						unconfirmedChange: true,
+						lastNotifiedAt:    prev.LastNotifiedAt,
 						msg: bridge.NotifyMessage{
 							Title:     fmt.Sprintf("[已恢复] 宿主机磁盘与 SMART 恢复正常：%s", res.Target),
 							Summary:   redact.Sanitize(buildHostNotifySummary(res), secrets...),
@@ -425,8 +445,10 @@ func (r *Runner) runCallbacks(
 						severity = "warn"
 					}
 					pending = append(pending, pendingNotification{
-						targetKey:  key,
-						isRecovery: false,
+						targetKey:         key,
+						isRecovery:        false,
+						unconfirmedChange: stateChanged,
+						lastNotifiedAt:    prev.LastNotifiedAt,
 						msg: bridge.NotifyMessage{
 							Title:     fmt.Sprintf("[%s] 宿主机磁盘/SMART 巡检告警：%s", label, res.Target),
 							Summary:   redact.Sanitize(buildHostNotifySummary(res), secrets...),
@@ -478,7 +500,8 @@ func (r *Runner) runCallbacks(
 		monitorReported = true
 	}
 
-	// Phase 3: Bounded serial notify phase.
+	// Phase 3: Bounded serial notify phase (anti-starvation priority + fair rotation).
+	sortPendingNotifications(pending)
 	notificationsSent := 0
 	recoveriesSent := 0
 	postNotifyChanged := false

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -268,6 +269,96 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	}
 }
 
+type pendingNotification struct {
+	endpointKey       string
+	isRecovery        bool
+	unconfirmedChange bool
+	lastNotifiedAt    int64
+	msg               bridge.NotifyMessage
+}
+
+// sortPendingNotifications aligns notification priority and fair rotation with host-disk-smart:
+//  1. Unconfirmed changes (first alert, escalation/state change, pending recovery, or
+//     previous delivery failure) strictly outrank cooldown-elapsed periodic reminders.
+//  2. Within the same priority tier, entries with older LastNotifiedAt (zero/never
+//     notified first) are sent earlier; ties keep their original order.
+func sortPendingNotifications(pending []pendingNotification) {
+	sort.SliceStable(pending, func(i, j int) bool {
+		if pending[i].unconfirmedChange != pending[j].unconfirmedChange {
+			return pending[i].unconfirmedChange
+		}
+		return pending[i].lastNotifiedAt < pending[j].lastNotifiedAt
+	})
+}
+
+func buildPendingNotification(
+	key string,
+	baseURL string,
+	report pve.Report,
+	sig string,
+	monSummary string,
+	prev alertEntry,
+	cfg config.Config,
+	now time.Time,
+	secrets []string,
+) (pendingNotification, bool) {
+	if !cfg.NotifyOnChange {
+		return pendingNotification{}, false
+	}
+	effNotifiedStatus, effNotifiedSig := effectiveNotifiedState(prev)
+	if report.OverallHealth == pve.StatusOK {
+		if effNotifiedStatus != "" && effNotifiedStatus != pve.StatusOK {
+			return pendingNotification{
+				endpointKey:       key,
+				isRecovery:        true,
+				unconfirmedChange: true,
+				lastNotifiedAt:    prev.LastNotifiedAt,
+				msg: bridge.NotifyMessage{
+					Title:     fmt.Sprintf("[已恢复] PVE 集群健康恢复正常：%s", baseURL),
+					Summary:   redact.Sanitize(monSummary, secrets...),
+					Severity:  "info",
+					EventType: "pve_health_recovered",
+					Metadata: map[string]string{
+						"base_url": baseURL,
+						"status":   pve.StatusOK,
+					},
+				},
+			}, true
+		}
+		return pendingNotification{}, false
+	}
+
+	cooldown := time.Duration(cfg.CooldownMinutes) * time.Minute
+	stateChanged := effNotifiedStatus != report.OverallHealth || effNotifiedSig != sig
+	cooldownElapsed := prev.LastNotifiedAt == 0 || cooldown == 0 || now.Unix()-prev.LastNotifiedAt >= int64(cooldown.Seconds())
+	if !stateChanged && !cooldownElapsed {
+		return pendingNotification{}, false
+	}
+	label := "异常"
+	severity := "error"
+	if report.OverallHealth == pve.StatusWarn {
+		label = "预警"
+		severity = "warn"
+	}
+	return pendingNotification{
+		endpointKey:       key,
+		isRecovery:        false,
+		unconfirmedChange: stateChanged,
+		lastNotifiedAt:    prev.LastNotifiedAt,
+		msg: bridge.NotifyMessage{
+			Title:     fmt.Sprintf("[%s] PVE 节点与存储/备份巡检告警：%s", label, baseURL),
+			Summary:   redact.Sanitize(monSummary, secrets...),
+			Severity:  severity,
+			EventType: "pve_health_alert",
+			Metadata: map[string]string{
+				"base_url":   baseURL,
+				"status":     report.OverallHealth,
+				"error_code": report.ErrorCode,
+			},
+		},
+	}, true
+}
+
 func (r *Runner) runCallbacks(
 	ctx context.Context,
 	client bridge.Client,
@@ -297,50 +388,9 @@ func (r *Runner) runCallbacks(
 
 	// Decide whether a notification is warranted by comparing current observed state
 	// against the last confirmed-delivered notification state.
-	var pendingMsg *bridge.NotifyMessage
-	isRecovery := false
-
-	if cfg.NotifyOnChange {
-		if report.OverallHealth == pve.StatusOK {
-			if effNotifiedStatus != "" && effNotifiedStatus != pve.StatusOK {
-				msg := bridge.NotifyMessage{
-					Title:     fmt.Sprintf("[已恢复] PVE 集群健康恢复正常：%s", baseURL),
-					Summary:   redact.Sanitize(monReport.Summary, secrets...),
-					Severity:  "info",
-					EventType: "pve_health_recovered",
-					Metadata: map[string]string{
-						"base_url": baseURL,
-						"status":   pve.StatusOK,
-					},
-				}
-				pendingMsg = &msg
-				isRecovery = true
-			}
-		} else {
-			cooldown := time.Duration(cfg.CooldownMinutes) * time.Minute
-			stateChanged := effNotifiedStatus != report.OverallHealth || effNotifiedSig != sig
-			cooldownElapsed := prev.LastNotifiedAt == 0 || cooldown == 0 || now.Unix()-prev.LastNotifiedAt >= int64(cooldown.Seconds())
-			if stateChanged || cooldownElapsed {
-				label := "异常"
-				severity := "error"
-				if report.OverallHealth == pve.StatusWarn {
-					label = "预警"
-					severity = "warn"
-				}
-				msg := bridge.NotifyMessage{
-					Title:     fmt.Sprintf("[%s] PVE 节点与存储/备份巡检告警：%s", label, baseURL),
-					Summary:   redact.Sanitize(monReport.Summary, secrets...),
-					Severity:  severity,
-					EventType: "pve_health_alert",
-					Metadata: map[string]string{
-						"base_url":   baseURL,
-						"status":     report.OverallHealth,
-						"error_code": report.ErrorCode,
-					},
-				}
-				pendingMsg = &msg
-			}
-		}
+	var pending []pendingNotification
+	if item, ok := buildPendingNotification(key, baseURL, report, sig, monReport.Summary, prev, cfg, now, secrets); ok {
+		pending = append(pending, item)
 	}
 
 	// Phase 1: Persist observed health state BEFORE monitor/notify while preserving
@@ -375,34 +425,37 @@ func (r *Runner) runCallbacks(
 		monitorReported = true
 	}
 
-	// Phase 3: Bounded serial notify phase.
+	// Phase 3: Bounded serial notify phase (anti-starvation priority + fair rotation).
+	sortPendingNotifications(pending)
 	notificationsSent := 0
 	recoveriesSent := 0
 	postNotifyChanged := false
-	if pendingMsg != nil {
+	for _, item := range pending {
 		notifyCtx, notifyCancel, hasBudget := deriveNotifyContext(ctx)
 		if !hasBudget {
 			warnings = append(warnings, "通知阶段剩余预算不足，已跳过通知")
-		} else {
-			if err := client.SendNotify(notifyCtx, *pendingMsg); err != nil {
-				warnings = append(warnings, "告警/恢复通知发送失败: "+redact.Sanitize(err.Error(), secrets...))
-			} else {
-				if isRecovery {
-					recoveriesSent++
-					coreEntry.NotifiedStatus = pve.StatusOK
-					coreEntry.NotifiedSignature = coreEntry.Signature
-					coreEntry.LastNotifiedAt = 0
-				} else {
-					notificationsSent++
-					coreEntry.NotifiedStatus = coreEntry.Status
-					coreEntry.NotifiedSignature = coreEntry.Signature
-					coreEntry.LastNotifiedAt = now.Unix()
-				}
-				state.Endpoints[key] = coreEntry
-				postNotifyChanged = true
-			}
+			break
 		}
+		err := client.SendNotify(notifyCtx, item.msg)
 		notifyCancel()
+		if err != nil {
+			warnings = append(warnings, "告警/恢复通知发送失败: "+redact.Sanitize(err.Error(), secrets...))
+			continue
+		}
+		entry := state.Endpoints[item.endpointKey]
+		if item.isRecovery {
+			recoveriesSent++
+			entry.NotifiedStatus = pve.StatusOK
+			entry.NotifiedSignature = entry.Signature
+			entry.LastNotifiedAt = 0
+		} else {
+			notificationsSent++
+			entry.NotifiedStatus = entry.Status
+			entry.NotifiedSignature = entry.Signature
+			entry.LastNotifiedAt = now.Unix()
+		}
+		state.Endpoints[item.endpointKey] = entry
+		postNotifyChanged = true
 	}
 
 	// Phase 4: Commit cooldown / recovery state ONLY after successful delivery.

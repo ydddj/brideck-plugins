@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/brideck/brideck-plugins/plugins/pve-node-health/internal/bridge"
+	"github.com/brideck/brideck-plugins/plugins/pve-node-health/internal/config"
 	"github.com/brideck/brideck-plugins/plugins/pve-node-health/internal/pve"
 )
 
@@ -624,5 +625,203 @@ func TestRunnerR1_002_PendingNotificationRetryOnFailureRateLimitAndBudget(t *tes
 				t.Fatalf("ep%d run3 expected dedup, got %+v", idx+1, res.Detail)
 			}
 		}
+	})
+}
+
+func TestRunnerR3_AntiStarvationPriorityAndFairRotation(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	cfg := config.Config{
+		CooldownMinutes: 60,
+		NotifyOnChange:  true,
+	}
+
+	warnReport := pve.Report{OverallHealth: pve.StatusWarn, ErrorCode: "storage_warn"}
+	warnSig := buildReportSignature(warnReport)
+	errReport := pve.Report{OverallHealth: pve.StatusError, ErrorCode: "storage_crit"}
+	errSig := buildReportSignature(errReport)
+	okReport := pve.Report{OverallHealth: pve.StatusOK}
+
+	t.Run("unconfirmed changes strictly outrank cooldown reminders and rotate fairly by LastNotifiedAt", func(t *testing.T) {
+		type candidate struct {
+			id     string
+			report pve.Report
+			prev   alertEntry
+		}
+		candidates := []candidate{
+			{
+				id:     "reminder-newer",
+				report: errReport,
+				prev: alertEntry{
+					Status:            pve.StatusError,
+					Signature:         errSig,
+					NotifiedStatus:    pve.StatusError,
+					NotifiedSignature: errSig,
+					LastNotifiedAt:    now.Add(-90 * time.Minute).Unix(),
+				},
+			},
+			{
+				id:     "reminder-oldest-1",
+				report: errReport,
+				prev: alertEntry{
+					Status:            pve.StatusError,
+					Signature:         errSig,
+					NotifiedStatus:    pve.StatusError,
+					NotifiedSignature: errSig,
+					LastNotifiedAt:    now.Add(-120 * time.Minute).Unix(),
+				},
+			},
+			{
+				id:     "pending-recovery",
+				report: okReport,
+				prev: alertEntry{
+					Status:            pve.StatusOK,
+					Signature:         buildReportSignature(okReport),
+					NotifiedStatus:    pve.StatusError,
+					NotifiedSignature: errSig,
+					LastNotifiedAt:    now.Add(-70 * time.Minute).Unix(),
+				},
+			},
+			{
+				id:     "reminder-oldest-2",
+				report: errReport,
+				prev: alertEntry{
+					Status:            pve.StatusError,
+					Signature:         errSig,
+					NotifiedStatus:    pve.StatusError,
+					NotifiedSignature: errSig,
+					LastNotifiedAt:    now.Add(-120 * time.Minute).Unix(),
+				},
+			},
+			{
+				id:     "pending-escalation",
+				report: errReport,
+				prev: alertEntry{
+					Status:            pve.StatusError,
+					Signature:         errSig,
+					NotifiedStatus:    pve.StatusWarn,
+					NotifiedSignature: warnSig,
+					LastNotifiedAt:    now.Add(-80 * time.Minute).Unix(),
+				},
+			},
+			{
+				id:     "never-notified-1",
+				report: errReport,
+				prev: alertEntry{
+					Status:    pve.StatusError,
+					Signature: errSig,
+				},
+			},
+			{
+				id:     "never-notified-2",
+				report: errReport,
+				prev: alertEntry{
+					Status:    pve.StatusError,
+					Signature: errSig,
+				},
+			},
+		}
+
+		var pending []pendingNotification
+		for _, c := range candidates {
+			sig := buildReportSignature(c.report)
+			item, ok := buildPendingNotification(c.id, "https://"+c.id+".local:8006", c.report, sig, "summary", c.prev, cfg, now, nil)
+			if !ok {
+				t.Fatalf("expected candidate %s to produce a pending notification", c.id)
+			}
+			pending = append(pending, item)
+		}
+
+		sortPendingNotifications(pending)
+
+		want := []string{
+			"never-notified-1",
+			"never-notified-2",
+			"pending-escalation",
+			"pending-recovery",
+			"reminder-oldest-1",
+			"reminder-oldest-2",
+			"reminder-newer",
+		}
+		if len(pending) != len(want) {
+			t.Fatalf("unexpected pending length: got %d, want %d", len(pending), len(want))
+		}
+		for i, w := range want {
+			if pending[i].endpointKey != w {
+				t.Fatalf("idx %d: got %q, want %q", i, pending[i].endpointKey, w)
+			}
+		}
+	})
+
+	t.Run("multi-endpoint sync cooldown expiry rotates fairly under 10-per-run quota", func(t *testing.T) {
+		ids := make([]string, 12)
+		state := make(map[string]alertEntry, 12)
+		for i := 0; i < 12; i++ {
+			ids[i] = "pve-" + strconv.Itoa(i+1)
+		}
+
+		runRound := func(ts time.Time) (attempted []string, delivered []string) {
+			var pending []pendingNotification
+			for _, id := range ids {
+				prev := state[id]
+				item, ok := buildPendingNotification(id, "https://"+id+".local:8006", errReport, errSig, "summary", prev, cfg, ts, nil)
+				if ok {
+					pending = append(pending, item)
+				}
+				effStatus, effSig := effectiveNotifiedState(prev)
+				state[id] = alertEntry{
+					Status:            errReport.OverallHealth,
+					Signature:         errSig,
+					LastCheckedAt:     ts.Unix(),
+					NotifiedStatus:    effStatus,
+					NotifiedSignature: effSig,
+					LastNotifiedAt:    prev.LastNotifiedAt,
+				}
+			}
+			sortPendingNotifications(pending)
+			for idx, item := range pending {
+				attempted = append(attempted, item.endpointKey)
+				if idx >= 10 {
+					continue // simulated HTTP 429 rate limit
+				}
+				delivered = append(delivered, item.endpointKey)
+				entry := state[item.endpointKey]
+				entry.NotifiedStatus = entry.Status
+				entry.NotifiedSignature = entry.Signature
+				entry.LastNotifiedAt = ts.Unix()
+				state[item.endpointKey] = entry
+			}
+			return attempted, delivered
+		}
+
+		assertSliceEqual := func(label string, got, want []string) {
+			t.Helper()
+			if len(got) != len(want) {
+				t.Fatalf("%s length mismatch: got %d (%v), want %d (%v)", label, len(got), got, len(want), want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%s mismatch at idx %d: got %q, want %q", label, i, got[i], want[i])
+				}
+			}
+		}
+
+		att1, del1 := runRound(now)
+		assertSliceEqual("round1 attempted", att1, ids)
+		assertSliceEqual("round1 delivered", del1, ids[:10])
+
+		att2, del2 := runRound(now.Add(61 * time.Minute))
+		wantAtt2 := append(append([]string(nil), ids[10], ids[11]), ids[:10]...)
+		wantDel2 := append(append([]string(nil), ids[10], ids[11]), ids[:8]...)
+		assertSliceEqual("round2 attempted", att2, wantAtt2)
+		assertSliceEqual("round2 delivered", del2, wantDel2)
+
+		att3, del3 := runRound(now.Add(122 * time.Minute))
+		wantAtt3 := make([]string, 0, 12)
+		wantAtt3 = append(wantAtt3, ids[8], ids[9])
+		wantAtt3 = append(wantAtt3, ids[:8]...)
+		wantAtt3 = append(wantAtt3, ids[10], ids[11])
+		wantDel3 := append(append([]string(nil), ids[8], ids[9]), ids[:8]...)
+		assertSliceEqual("round3 attempted", att3, wantAtt3)
+		assertSliceEqual("round3 delivered", del3, wantDel3)
 	})
 }

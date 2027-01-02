@@ -917,3 +917,152 @@ func TestRunnerR1_002_PendingNotificationRetryOnFailureRateLimitAndBudget(t *tes
 		}
 	})
 }
+
+func TestRunnerR3_AntiStarvationPriorityAndFairRotation(t *testing.T) {
+	clientSigner, clientPEM := genKey(t)
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("12 hosts sync cooldown expiry under 10-per-run 429 rate limit has zero starvation and fair rotation", func(t *testing.T) {
+		hosts := make([]*testSSHHost, 12)
+		addrs := make([]string, 12)
+		for i := 0; i < 12; i++ {
+			hosts[i] = startTestSSHHost(t, clientSigner.PublicKey(), func(cmd string) (string, string, uint32) {
+				if cmd == "df -P -k -T" {
+					return "Filesystem Type 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 ext4 100000 96000 4000 96% /\n", "", 0
+				}
+				return "", "smartctl: not found", 127
+			})
+			addrs[i] = hosts[i].addr
+		}
+
+		fb := newFakeBridge(bridge.CredentialSecret{
+			ID: "cred_0123456789abcdef", Kind: "ssh_key", Username: "root", Secret: clientPEM,
+		})
+
+		var callMu sync.Mutex
+		var attempted []string
+		var delivered []string
+		resetRound := func() {
+			callMu.Lock()
+			attempted = nil
+			delivered = nil
+			callMu.Unlock()
+		}
+		snapshotRound := func() ([]string, []string) {
+			callMu.Lock()
+			defer callMu.Unlock()
+			a := append([]string(nil), attempted...)
+			d := append([]string(nil), delivered...)
+			return a, d
+		}
+		fb.sendNotifyFn = func(ctx context.Context, msg bridge.NotifyMessage) error {
+			callMu.Lock()
+			defer callMu.Unlock()
+			target := msg.Metadata["target"]
+			attempted = append(attempted, target)
+			if len(attempted) > 10 {
+				return errors.New("callback POST failed with HTTP 429")
+			}
+			delivered = append(delivered, target)
+			return nil
+		}
+
+		curTime := now
+		r := &Runner{
+			Bridge:      fb,
+			Now:         func() time.Time { return curTime },
+			DefaultAPI:  "http://127.0.0.1:8080/api/plugin",
+			DefaultAuth: "tok-1234",
+		}
+		req := RunRequest{
+			Config: map[string]any{
+				"credential_id":    "cred_0123456789abcdef",
+				"targets":          strings.Join(addrs, ","),
+				"cooldown_minutes": 60,
+				"notify_on_change": true,
+			},
+		}
+
+		assertSliceEqual := func(label string, got, want []string) {
+			t.Helper()
+			if len(got) != len(want) {
+				t.Fatalf("%s length mismatch: got %d (%v), want %d (%v)", label, len(got), got, len(want), want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%s mismatch at idx %d: got %q, want %q (full got=%v want=%v)", label, i, got[i], want[i], got, want)
+				}
+			}
+		}
+
+		// Round 1 (t=0): first 10 hosts delivered, hosts 11-12 hit 429.
+		resetRound()
+		res1 := r.Execute(context.Background(), req)
+		if res1.Detail["notifications_sent"] != 10 || res1.Detail["monitor_reported"] != true {
+			t.Fatalf("round1 expected 10 sent + monitor reported, got %+v", res1.Detail)
+		}
+		att1, del1 := snapshotRound()
+		assertSliceEqual("round1 attempted", att1, addrs)
+		assertSliceEqual("round1 delivered", del1, addrs[:10])
+
+		// Round 2 (t=61m): first 10 hosts' 60m cooldown expires synchronously!
+		// Hosts 11-12 (never delivered) MUST be sorted first and delivered (zero starvation);
+		// only the last 2 cooldown reminders (hosts 9-10, indices 8-9) are deferred by 429.
+		resetRound()
+		curTime = now.Add(61 * time.Minute)
+		res2 := r.Execute(context.Background(), req)
+		if res2.Detail["notifications_sent"] != 10 || res2.Detail["monitor_reported"] != true {
+			t.Fatalf("round2 expected 10 sent + monitor reported, got %+v", res2.Detail)
+		}
+		att2, del2 := snapshotRound()
+		wantAtt2 := append(append([]string(nil), addrs[10], addrs[11]), addrs[:10]...)
+		wantDel2 := append(append([]string(nil), addrs[10], addrs[11]), addrs[:8]...)
+		assertSliceEqual("round2 attempted", att2, wantAtt2)
+		assertSliceEqual("round2 delivered", del2, wantDel2)
+
+		// Round 3 (t=122m): all 12 hosts are eligible via cooldown expiry.
+		// Hosts 9-10 (indices 8-9, LastNotifiedAt=t0) MUST be sorted first ahead of the
+		// 10 hosts delivered at t1 (t+61m), achieving fair rotation across all 12 hosts.
+		resetRound()
+		curTime = now.Add(122 * time.Minute)
+		res3 := r.Execute(context.Background(), req)
+		if res3.Detail["notifications_sent"] != 10 || res3.Detail["monitor_reported"] != true {
+			t.Fatalf("round3 expected 10 sent + monitor reported, got %+v", res3.Detail)
+		}
+		att3, del3 := snapshotRound()
+		wantAtt3 := make([]string, 0, 12)
+		wantAtt3 = append(wantAtt3, addrs[8], addrs[9])
+		wantAtt3 = append(wantAtt3, addrs[:8]...)
+		wantAtt3 = append(wantAtt3, addrs[10], addrs[11])
+		wantDel3 := append(append([]string(nil), addrs[8], addrs[9]), addrs[:8]...)
+		assertSliceEqual("round3 attempted", att3, wantAtt3)
+		assertSliceEqual("round3 delivered", del3, wantDel3)
+	})
+
+	t.Run("unconfirmed changes strictly outrank cooldown reminders and keep stable config order on ties", func(t *testing.T) {
+		items := []pendingNotification{
+			{targetKey: "reminder-newer", unconfirmedChange: false, lastNotifiedAt: 200},
+			{targetKey: "reminder-old-1", unconfirmedChange: false, lastNotifiedAt: 100},
+			{targetKey: "recovery-pending", isRecovery: true, unconfirmedChange: true, lastNotifiedAt: 150},
+			{targetKey: "reminder-old-2", unconfirmedChange: false, lastNotifiedAt: 100},
+			{targetKey: "escalation-pending", unconfirmedChange: true, lastNotifiedAt: 120},
+			{targetKey: "never-notified-1", unconfirmedChange: true, lastNotifiedAt: 0},
+			{targetKey: "never-notified-2", unconfirmedChange: true, lastNotifiedAt: 0},
+		}
+		sortPendingNotifications(items)
+		want := []string{
+			"never-notified-1",
+			"never-notified-2",
+			"escalation-pending",
+			"recovery-pending",
+			"reminder-old-1",
+			"reminder-old-2",
+			"reminder-newer",
+		}
+		for i, w := range want {
+			if items[i].targetKey != w {
+				t.Fatalf("idx %d: got %q, want %q", i, items[i].targetKey, w)
+			}
+		}
+	})
+}
