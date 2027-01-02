@@ -24,6 +24,8 @@
 | [`dns-resolver-watch`](./plugins/dns-resolver-watch) | DNS 解析健康与延迟巡检 | `http://127.0.0.1:19181/run` | `bin/dns-resolver-watch` | 指定 DNS 解析器（A/AAAA/BOTH）可用性与响应延迟巡检、SSRF 硬拦截与恢复通知 |
 | [`http-endpoint-probe`](./plugins/http-endpoint-probe) | HTTP/HTTPS 服务探活与状态监控 | `http://127.0.0.1:19182/run` | `bin/http-endpoint-probe` | HTTP/HTTPS GET 状态码与延迟探活、受控 3 跳重定向、64 KiB 响应截断、零查询参数凭据约束与 SSRF 硬拦截 |
 | [`pve-nag-guard`](./plugins/pve-nag-guard) | PVE / PBS 去订阅弹窗与自动维护 | `http://127.0.0.1:19183/run` | `bin/pve-nag-guard` | 消费 M19 统一凭据库以受控 SSH 连接 Proxmox VE/PBS，默认只读 `check_only`，支持强制入站鉴权与可信出站绑定、TOFU/显式指纹防 MITM、`flock`+版本元数据绑定去弹窗/还原、写后回滚与结构化审计 |
+| [`pve-node-health`](./plugins/pve-node-health) | Proxmox VE 节点、存储与备份健康巡检 | `http://127.0.0.1:19184/run` | `bin/pve-node-health` | 严格只读消费 M19 `pve_token` 凭据，通过 HTTPS GET 巡检 PVE 节点在线与 CPU/内存负载、存储池容量阈值及 `vzdump` 备份任务成败与时效，禁用重定向与明文 HTTP、内置 SSRF 防护与 KV 告警去重 |
+| [`host-disk-smart`](./plugins/host-disk-smart) | 宿主机磁盘容量与 SMART 健康巡检 | `http://127.0.0.1:19185/run` | `bin/host-disk-smart` | 严格只读消费 M19 `ssh_key` / `ssh_password` 凭据，通过纯 Go SSH + TOFU/显式指纹校验巡检宿主机文件系统容量（`df`）与白名单块设备 SMART 健康状态、温度及错误计数，支持 `smartctl` 缺失优雅降级与受控并发隔离 |
 
 ---
 
@@ -41,7 +43,9 @@ brideck-plugins/
     ├── cert-expiry-watch/       # HTTPS/TLS 证书链与到期监控
     ├── dns-resolver-watch/      # DNS 解析健康与延迟巡检
     ├── http-endpoint-probe/     # HTTP/HTTPS 服务探活与状态监控
-    └── pve-nag-guard/           # PVE / PBS 去订阅弹窗与自动维护（M19 凭据库）
+    ├── pve-nag-guard/           # PVE / PBS 去订阅弹窗与自动维护（M19 凭据库）
+    ├── pve-node-health/         # Proxmox VE 节点、存储与备份健康巡检（M19 pve_token 只读）
+    └── host-disk-smart/         # 宿主机磁盘容量与 SMART 健康巡检（M19 SSH 只读）
 ```
 
 ---
@@ -51,10 +55,10 @@ brideck-plugins/
 所有验证与打包均在本地执行（不依赖远端 CI）：
 
 ```bash
-# 1. 静态检查（全部 4 款插件 go vet）
+# 1. 静态检查（全部 6 款插件 go vet）
 make vet
 
-# 2. 全量单元测试与竞态检测（全部 4 款插件 go test -race）
+# 2. 全量单元测试与竞态检测（全部 6 款插件 go test -race）
 make test
 
 # 3. 校验全部插件 plugin.json 与 plugin.command.json 契约合法性与一致性

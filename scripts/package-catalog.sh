@@ -7,7 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BASE_URL="https://github.com/ydddj/brideck-plugins/releases/download/v1.0.0"
 OUT_DIR="dist"
 ARCHES="linux/amd64,linux/arm64"
-PLUGINS="cert-expiry-watch,dns-resolver-watch,http-endpoint-probe,pve-nag-guard"
+PLUGINS="cert-expiry-watch,dns-resolver-watch,http-endpoint-probe,pve-nag-guard,pve-node-health,host-disk-smart"
 HOMEPAGE_BASE="https://github.com/ydddj/brideck-plugins/tree/main/plugins"
 
 usage() {
@@ -18,7 +18,7 @@ Options:
   --base-url <url>      HTTPS release download base URL (default: https://github.com/ydddj/brideck-plugins/releases/download/v1.0.0)
   --out-dir <dir>       Output directory for tar.gz, SHA256SUMS, and catalog.json (default: dist)
   --arches <list>       Comma-separated os/arch list (default: linux/amd64,linux/arm64)
-  --plugins <list>      Comma-separated plugin IDs (default: cert-expiry-watch,dns-resolver-watch,http-endpoint-probe,pve-nag-guard)
+  --plugins <list>      Comma-separated plugin IDs (default: cert-expiry-watch,dns-resolver-watch,http-endpoint-probe,pve-nag-guard,pve-node-health,host-disk-smart)
   -h, --help            Show this help message
 EOF
 }

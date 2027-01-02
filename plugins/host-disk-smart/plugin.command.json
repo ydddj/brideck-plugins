@@ -1,0 +1,109 @@
+{
+  "id": "host-disk-smart",
+  "name": "宿主机磁盘容量与 SMART 健康巡检",
+  "version": "1.0.0",
+  "api_version": 1,
+  "description": "严格只读 Tier 2 外部隔离插件：复用 BriDeck M19 凭据库（ssh_key / ssh_password）以纯 Go SSH + TOFU/显式指纹校验巡检宿主机文件系统容量（df）与白名单块设备 SMART 健康状态、温度及错误计数，支持 smartctl 缺失优雅降级与告警去重。",
+  "runtime": "command",
+  "entrypoint": "bin/host-disk-smart",
+  "capabilities": [
+    "schedule",
+    "action"
+  ],
+  "requested_scopes": [
+    "credentials:read",
+    "kv:read",
+    "kv:write",
+    "notify:send",
+    "monitors:report"
+  ],
+  "default_enabled": false,
+  "requires_confirm": false,
+  "config_schema": [
+    {
+      "key": "credential_id",
+      "label": "M19 SSH 凭据（ssh_key / ssh_password）",
+      "type": "string",
+      "format": "credential_ref",
+      "required": true,
+      "description": "选择已在 BriDeck M19 凭据库中创建并授权给本插件的 ssh_key 或 ssh_password 凭据（格式 cred_<16位十六进制>）。"
+    },
+    {
+      "key": "targets",
+      "label": "目标宿主机列表（host[:port]，可选）",
+      "type": "string",
+      "required": false,
+      "description": "逗号或换行分隔的宿主机地址（最多 16 台，严禁 userinfo/路径）。留空时自动回退使用所选 M19 凭据的 target_hint 与 port（默认 22）。"
+    },
+    {
+      "key": "expected_host_keys",
+      "label": "显式 SSH 主机指纹白名单（可选）",
+      "type": "string",
+      "required": false,
+      "description": "逗号或换行分隔的 host[:port]=SHA256:... 显式主机指纹映射，优先级高于 TOFU。"
+    },
+    {
+      "key": "tofu_trust_on_first_use",
+      "label": "首次连接自动信任并固定主机指纹（TOFU）",
+      "type": "bool",
+      "default": true,
+      "description": "开启后未在白名单中的目标将在首次连接时固定其 SHA256 指纹至 KV，后续变化立即拦截防 MITM；关闭时仅允许白名单或已固定目标。"
+    },
+    {
+      "key": "disk_warn_pct",
+      "label": "文件系统容量预警阈值（%）",
+      "type": "number",
+      "default": 85,
+      "description": "非伪文件系统挂载点使用率达到或超过该百分比时触发 warn（1-99，需小于 disk_crit_pct）。"
+    },
+    {
+      "key": "disk_crit_pct",
+      "label": "文件系统容量严重阈值（%）",
+      "type": "number",
+      "default": 95,
+      "description": "非伪文件系统挂载点使用率达到或超过该百分比时触发 error（2-100，需大于 disk_warn_pct）。"
+    },
+    {
+      "key": "temp_warn_c",
+      "label": "磁盘温度预警阈值（°C）",
+      "type": "number",
+      "default": 55,
+      "description": "SMART 报告的磁盘温度达到或超过该摄氏度时触发 warn（20-110，需小于 temp_crit_c）。"
+    },
+    {
+      "key": "temp_crit_c",
+      "label": "磁盘温度严重阈值（°C）",
+      "type": "number",
+      "default": 65,
+      "description": "SMART 报告的磁盘温度达到或超过该摄氏度时触发 error（25-120，需大于 temp_warn_c）。"
+    },
+    {
+      "key": "timeout_seconds",
+      "label": "单目标 SSH 超时（秒）",
+      "type": "number",
+      "default": 8,
+      "description": "单个宿主机 SSH 连接与巡检总超时（2-15 秒）。"
+    },
+    {
+      "key": "cooldown_minutes",
+      "label": "同状态告警冷却（分钟）",
+      "type": "number",
+      "default": 60,
+      "description": "相同异常状态在此冷却窗口内不重复告警（0-10080 分钟；状态升级或恢复立即通知）。"
+    },
+    {
+      "key": "notify_on_change",
+      "label": "状态变更与恢复时发送通知",
+      "type": "bool",
+      "default": true,
+      "description": "开启后仅在首次异常、状态/签名变更、冷却到期或恢复正常时通过 notify:send 发送通知。"
+    },
+    {
+      "key": "plugin_token",
+      "label": "Sidecar 入站鉴权令牌（HTTP 模式）",
+      "type": "secret",
+      "required": false,
+      "description": "HTTP Sidecar 模式下 BriDeck Core 写入 X-BriDeck-Plugin-Token 的共享密钥（与 HOST_DISK_SMART_TOKEN 一致；command 模式可留空）。"
+    }
+  ]
+}

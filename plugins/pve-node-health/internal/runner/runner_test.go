@@ -1,0 +1,362 @@
+package runner
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/brideck/brideck-plugins/plugins/pve-node-health/internal/bridge"
+	"github.com/brideck/brideck-plugins/plugins/pve-node-health/internal/pve"
+)
+
+type fakeBridge struct {
+	mu           sync.Mutex
+	cred         bridge.CredentialSecret
+	credErr      error
+	kv           map[string]string
+	events       []string
+	notifies     []bridge.NotifyMessage
+	monitors     []bridge.MonitorReport
+	notifyDelay  time.Duration
+	notifyErr    error
+	putKVCounter int
+}
+
+func newFakeBridge(cred bridge.CredentialSecret) *fakeBridge {
+	return &fakeBridge{
+		cred: cred,
+		kv:   map[string]string{},
+	}
+}
+
+func (f *fakeBridge) GetCredential(ctx context.Context, credID string) (bridge.CredentialSecret, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "cred:"+credID)
+	if f.credErr != nil {
+		return bridge.CredentialSecret{}, f.credErr
+	}
+	return f.cred, nil
+}
+
+func (f *fakeBridge) GetKV(ctx context.Context, key string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "getkv:"+key)
+	v, ok := f.kv[key]
+	return v, ok, nil
+}
+
+func (f *fakeBridge) PutKV(ctx context.Context, key, value string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putKVCounter++
+	f.events = append(f.events, "putkv:"+key)
+	f.kv[key] = value
+	return nil
+}
+
+func (f *fakeBridge) SendNotify(ctx context.Context, msg bridge.NotifyMessage) error {
+	f.mu.Lock()
+	delay := f.notifyDelay
+	err := f.notifyErr
+	f.mu.Unlock()
+
+	if delay > 0 {
+		select {
+		case <-ctx.Done():
+			f.mu.Lock()
+			f.events = append(f.events, "notify:timeout")
+			f.mu.Unlock()
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "notify:"+msg.EventType)
+	if err != nil {
+		return err
+	}
+	f.notifies = append(f.notifies, msg)
+	return nil
+}
+
+func (f *fakeBridge) ReportMonitor(ctx context.Context, report bridge.MonitorReport) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "monitor:"+report.OverallHealth)
+	f.monitors = append(f.monitors, report)
+	return nil
+}
+
+func startMockPVE(t *testing.T, tokenID, tokenSecret string, diskUsed, diskMax int64, backupStatus string, now time.Time) *httptest.Server {
+	t.Helper()
+	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "PVEAPIToken="+tokenID+"="+tokenSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.RequestURI() {
+		case "/api2/json/nodes":
+			_, _ = w.Write([]byte(`{"data":[{"node":"pve-01","status":"online","cpu":0.15,"mem":2048,"maxmem":8192,"uptime":12345}]}`))
+		case "/api2/json/cluster/resources?type=storage":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"node": "pve-01", "storage": "local-lvm", "status": "available", "disk": diskUsed, "maxdisk": diskMax},
+				},
+			})
+		case "/api2/json/cluster/tasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"node": "pve-01", "type": "vzdump", "status": backupStatus, "starttime": now.Add(-2 * time.Hour).Unix(), "endtime": now.Add(-1 * time.Hour).Unix()},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func assertNoSecretLeak(t *testing.T, secrets []string, res RunResult, fb *fakeBridge) {
+	t.Helper()
+	rawRes, _ := json.Marshal(res)
+	rawNotifies, _ := json.Marshal(fb.notifies)
+	rawMonitors, _ := json.Marshal(fb.monitors)
+	rawKV, _ := json.Marshal(fb.kv)
+	all := string(rawRes) + "\n" + string(rawNotifies) + "\n" + string(rawMonitors) + "\n" + string(rawKV)
+	for _, s := range secrets {
+		if s != "" && strings.Contains(all, s) {
+			t.Fatalf("SECRET LEAKED: %q found in serialized output/callbacks", s)
+		}
+	}
+}
+
+func TestRunnerFourPhaseCooldownRecoveryAndFallbackTargetHint(t *testing.T) {
+	const tokenID = "monitor@pam!readonly"
+	const tokenSecret = "pve-super-secret-value-99999"
+	const bridgeToken = "bridge-scoped-secret-77777"
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	diskUsed := int64(900) // 90% -> warn
+	backupStatus := "OK"
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "PVEAPIToken="+tokenID+"="+tokenSecret {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		du := diskUsed
+		bs := backupStatus
+		mu.Unlock()
+		switch r.URL.RequestURI() {
+		case "/api2/json/nodes":
+			_, _ = w.Write([]byte(`{"data":[{"node":"pve-01","status":"online","cpu":0.15,"mem":2048,"maxmem":8192,"uptime":12345}]}`))
+		case "/api2/json/cluster/resources?type=storage":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"node": "pve-01", "storage": "local-lvm", "status": "available", "disk": du, "maxdisk": 1000},
+				},
+			})
+		case "/api2/json/cluster/tasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"node": "pve-01", "type": "vzdump", "status": bs, "starttime": now.Add(-2 * time.Hour).Unix(), "endtime": now.Add(-1 * time.Hour).Unix()},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	fb := newFakeBridge(bridge.CredentialSecret{
+		ID:         "cred_0123456789abcdef",
+		Name:       "pve-main",
+		Kind:       "pve_token",
+		TargetHint: u.Hostname(), // Fallback target_hint + port when base_url is empty!
+		Port:       port,
+		Username:   tokenID,
+		Secret:     tokenSecret,
+	})
+
+	curTime := now
+	r := &Runner{
+		Inspector:   &pve.Inspector{RootCAs: pool},
+		Bridge:      fb,
+		Now:         func() time.Time { return curTime },
+		DefaultAPI:  "http://127.0.0.1:18080/api/plugin",
+		DefaultAuth: bridgeToken,
+	}
+
+	req := RunRequest{
+		Trigger: "schedule",
+		Config: map[string]any{
+			"credential_id":    "cred_0123456789abcdef",
+			"storage_warn_pct": 85,
+			"storage_crit_pct": 95,
+			"cooldown_minutes": 60,
+			"notify_on_change": true,
+		},
+	}
+
+	// Run 1: Warn -> fires alert, executes 4 phases in strict order: getkv -> putkv -> monitor -> notify -> putkv
+	res1 := r.Execute(context.Background(), req)
+	if res1.Status != "ok" || res1.Detail["overall_health"] != "warn" {
+		t.Fatalf("run 1 unexpected result: %+v", res1)
+	}
+	if res1.Detail["notifications_sent"] != 1 || res1.Detail["monitor_reported"] != true {
+		t.Fatalf("run 1 expected 1 notify and monitor reported, got %+v", res1.Detail)
+	}
+	wantOrder := []string{"cred:cred_0123456789abcdef", "getkv:alert_state", "putkv:alert_state", "monitor:warn", "notify:pve_health_alert", "putkv:alert_state"}
+	if strings.Join(fb.events, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("unexpected 4-phase order: got=%v want=%v", fb.events, wantOrder)
+	}
+	assertNoSecretLeak(t, []string{tokenSecret, bridgeToken}, res1, fb)
+
+	// Run 2: Same warn 10 min later -> suppressed by cooldown (0 notifications)
+	curTime = now.Add(10 * time.Minute)
+	res2 := r.Execute(context.Background(), req)
+	if res2.Detail["notifications_sent"] != 0 {
+		t.Fatalf("run 2 expected cooldown dedup, got %+v", res2.Detail)
+	}
+
+	// Run 3: Escalates to crit (97%) within cooldown -> state changed, sends alert immediately
+	mu.Lock()
+	diskUsed = 970
+	mu.Unlock()
+	curTime = now.Add(15 * time.Minute)
+	res3 := r.Execute(context.Background(), req)
+	if res3.Detail["overall_health"] != "error" || res3.Detail["notifications_sent"] != 1 {
+		t.Fatalf("run 3 expected crit escalation alert, got %+v", res3.Detail)
+	}
+
+	// Run 4: Recovers to healthy (40%) -> sends recovery notification
+	mu.Lock()
+	diskUsed = 400
+	mu.Unlock()
+	curTime = now.Add(20 * time.Minute)
+	res4 := r.Execute(context.Background(), req)
+	if res4.Detail["overall_health"] != "ok" || res4.Detail["recoveries_sent"] != 1 {
+		t.Fatalf("run 4 expected recovery notification, got %+v", res4.Detail)
+	}
+	assertNoSecretLeak(t, []string{tokenSecret, bridgeToken}, res4, fb)
+}
+
+func TestRunnerRejectsInvalidCredentialKindAndUntrustedCallback(t *testing.T) {
+	const sshSecret = "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET"
+
+	t.Run("rejects ssh_key credential kind", func(t *testing.T) {
+		fb := newFakeBridge(bridge.CredentialSecret{
+			ID:       "cred_0123456789abcdef",
+			Kind:     "ssh_key",
+			Username: "root",
+			Secret:   sshSecret,
+		})
+		r := &Runner{Bridge: fb, DefaultAPI: "http://127.0.0.1:8080/api/plugin", DefaultAuth: "tok-1234"}
+		res := r.Execute(context.Background(), RunRequest{
+			Config: map[string]any{"credential_id": "cred_0123456789abcdef"},
+		})
+		if res.Status != "error" || res.Detail["error_code"] != "invalid_credential_kind" {
+			t.Fatalf("expected invalid_credential_kind, got %+v", res)
+		}
+		assertNoSecretLeak(t, []string{sshSecret}, res, fb)
+	})
+
+	t.Run("rejects untrusted api_url override", func(t *testing.T) {
+		fb := newFakeBridge(bridge.CredentialSecret{ID: "cred_0123456789abcdef", Kind: "pve_token", Username: "u@pam!t", Secret: "sec-1234"})
+		r := &Runner{Bridge: fb, DefaultAPI: "http://127.0.0.1:8080/api/plugin", DefaultAuth: "tok-1234"}
+		res := r.Execute(context.Background(), RunRequest{
+			APIURL: "http://evil.example/api/plugin",
+			Config: map[string]any{"credential_id": "cred_0123456789abcdef"},
+		})
+		if res.Status != "error" || res.Detail["error_code"] != "untrusted_callback_target" {
+			t.Fatalf("expected untrusted_callback_target, got %+v", res)
+		}
+	})
+
+	t.Run("dry_run has zero callback side effects", func(t *testing.T) {
+		now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+		srv := startMockPVE(t, "mon@pam!ro", "dryrun-secret-5555", 960, 1000, "OK", now)
+		defer srv.Close()
+		pool := x509.NewCertPool()
+		pool.AddCert(srv.Certificate())
+
+		fb := newFakeBridge(bridge.CredentialSecret{
+			ID:       "cred_0123456789abcdef",
+			Kind:     "pve_token",
+			Username: "mon@pam!ro",
+			Secret:   "dryrun-secret-5555",
+		})
+		r := &Runner{
+			Inspector:   &pve.Inspector{RootCAs: pool},
+			Bridge:      fb,
+			Now:         func() time.Time { return now },
+			DefaultAPI:  "http://127.0.0.1:8080/api/plugin",
+			DefaultAuth: "tok-1234",
+		}
+		res := r.Execute(context.Background(), RunRequest{
+			DryRun: true,
+			Config: map[string]any{
+				"credential_id": "cred_0123456789abcdef",
+				"base_url":      srv.URL,
+			},
+		})
+		if res.Status != "ok" || len(fb.kv) != 0 || len(fb.notifies) != 0 || len(fb.monitors) != 0 {
+			t.Fatalf("dry_run must have zero KV/notify/monitor side effects, got res=%+v events=%v", res, fb.events)
+		}
+		assertNoSecretLeak(t, []string{"dryrun-secret-5555"}, res, fb)
+	})
+
+	t.Run("slow notify never starves KV and monitor", func(t *testing.T) {
+		now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+		srv := startMockPVE(t, "mon@pam!ro", "slow-secret-8888", 960, 1000, "OK", now)
+		defer srv.Close()
+		pool := x509.NewCertPool()
+		pool.AddCert(srv.Certificate())
+
+		fb := newFakeBridge(bridge.CredentialSecret{
+			ID:       "cred_0123456789abcdef",
+			Kind:     "pve_token",
+			Username: "mon@pam!ro",
+			Secret:   "slow-secret-8888",
+		})
+		fb.notifyDelay = 3 * time.Second
+		fb.notifyErr = errors.New("notify slow")
+
+		r := &Runner{
+			Inspector:   &pve.Inspector{RootCAs: pool},
+			Bridge:      fb,
+			Now:         func() time.Time { return now },
+			DefaultAPI:  "http://127.0.0.1:8080/api/plugin",
+			DefaultAuth: "tok-1234",
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+		defer cancel()
+
+		res := r.Execute(ctx, RunRequest{
+			Config: map[string]any{
+				"credential_id": "cred_0123456789abcdef",
+				"base_url":      srv.URL,
+			},
+		})
+		if res.Status != "ok" || res.Detail["monitor_reported"] != true || fb.putKVCounter != 1 {
+			t.Fatalf("expected monitor reported and Phase 1 KV written (Phase 4 skipped), got detail=%+v putKV=%d", res.Detail, fb.putKVCounter)
+		}
+	})
+}
