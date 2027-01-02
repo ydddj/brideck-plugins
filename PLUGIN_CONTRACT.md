@@ -50,7 +50,12 @@ BriDeck 宿主持有 `/var/run/docker.sock`（等同宿主机 root 权限）及�
 - `number`：数值输入（支持 `min` / `max` 范围限制）
 - `select`：下拉单选（通过 `options: [{"value": "...", "label": "..."}]` 定义选项）
 
-每个 `ConfigField` 支持属性：`key`、`label`、`type`、`default`、`required`、`min`、`max`、`options`、`placeholder`、`help`。
+每个 `ConfigField` 支持属性：`key`、`label`、`type`、`format`（可选）、`default`、`required`、`min`、`max`、`options`、`placeholder`、`help`。
+
+其中可选语义校验标记 `format` 当前约定以下两项：
+
+- `credential_ref`（仅用于 `type: "string"`）：绑定 BriDeck M19 统一凭据库中的凭据 ID（格式 `^cred_[0-9a-f]{16}$`），由 Core 管理页渲染凭据下拉选择器并做写入前鉴权校验；声明该字段的插件必须在 `requested_scopes` 中包含 `"credentials:read"`。
+- `pure_http_url_list`（仅用于 `type: "string"`）：纯 `http://`/`https://` 目标列表，严格禁止查询参数（`?`）、片段（`#`）与 `userinfo`。
 
 ---
 
@@ -94,7 +99,7 @@ BriDeck 宿主持有 `/var/run/docker.sock`（等同宿主机 root 权限）及�
 }
 ```
 
-> 注：`api_url` 与 `api_token` 可由 Core 在请求体按次注入，或由 Sidecar 进程环境 `BRIDECK_PLUGIN_API` / `BRIDECK_PLUGIN_TOKEN` 提供；严禁写入任何日志。
+> 注：对于消费 `credentials:read` 等高权限回调或涉及远端写操作的 `http` Sidecar 插件（如 `pve-nag-guard`），**必须**配置非空入站令牌（如 `--token` / `PVE_NAG_GUARD_TOKEN`，缺失时拒绝启动且 `/run` Fail-Closed 返回 `503`），并且出站回调**必须**严格绑定进程部署环境注入的可信 `BRIDECK_PLUGIN_API` 与 `BRIDECK_PLUGIN_TOKEN`，严禁将部署级令牌发送至请求载荷中任意或不一致的 `api_url`，严禁允许请求体覆盖部署级回调目标或凭据；严禁写入任何日志。
 
 - **超时与上限**：Core 调用硬超时 **15 秒**，响应体上限 **2 MiB**。
 - **响应体**：返回单个合法 JSON `RunResult`（见第五节）。
@@ -165,6 +170,7 @@ Core 对 Token 做常量时间 SHA-256 比对并逐项校验 `granted_scopes`：
 
 | Scope | 对应回调接口 | 权限说明 |
 | :--- | :--- | :--- |
+| `credentials:read` | `GET /api/plugin/credentials/{id}` | 按需读取管理员显式授权给本插件的 M19 统一凭据（`id` 须匹配 `^cred_[0-9a-f]{16}$`）；返回扁平 JSON `{"id","name","kind","target_hint","username","port","secret","passphrase"}`；未授权/禁用返回 `403`、限流返回 `429`、审计失败 Fail-Closed 返回 `503`；`secret`/`passphrase` 仅允许驻留内存，严禁落盘、打印或写入 `RunResult`/KV/通知/监控 |
 | `kv:read` | `GET /api/plugin/kv/{key}` | 读取本插件命名空间下的 KV 值（不存在返回 `404`；`key` 须满足 `^[A-Za-z0-9._:-]{1,128}$` 且不含 `..`） |
 | `kv:write` | `PUT /api/plugin/kv/{key}` | 写入本插件命名空间下的 KV 值（单 key 上限 64 KiB，请求体 `{"value":"..."}`；`key` 须满足 `^[A-Za-z0-9._:-]{1,128}$` 且不含 `..`） |
 | `notify:send` | `POST /api/plugin/notify` | 经 BriDeck 门铃通道发送分级告警/恢复通知，载荷为 `{"title":"必填<=200字节","summary":"必填<=2000字节","severity":"info\|warn\|error","event_type":"可选<=64字节","metadata":{"k":"v"}}` |

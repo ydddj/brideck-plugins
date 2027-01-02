@@ -23,6 +23,7 @@
 | [`cert-expiry-watch`](./plugins/cert-expiry-watch) | HTTPS/TLS 证书到期监控 | `http://127.0.0.1:19180/run` | `bin/cert-expiry-watch` | TLS 证书链校验与到期天数分级预警、SSRF 防护、KV 冷却去重与恢复通知 |
 | [`dns-resolver-watch`](./plugins/dns-resolver-watch) | DNS 解析健康与延迟巡检 | `http://127.0.0.1:19181/run` | `bin/dns-resolver-watch` | 指定 DNS 解析器（A/AAAA/BOTH）可用性与响应延迟巡检、SSRF 硬拦截与恢复通知 |
 | [`http-endpoint-probe`](./plugins/http-endpoint-probe) | HTTP/HTTPS 服务探活与状态监控 | `http://127.0.0.1:19182/run` | `bin/http-endpoint-probe` | HTTP/HTTPS GET 状态码与延迟探活、受控 3 跳重定向、64 KiB 响应截断、零查询参数凭据约束与 SSRF 硬拦截 |
+| [`pve-nag-guard`](./plugins/pve-nag-guard) | PVE / PBS 去订阅弹窗与自动维护 | `http://127.0.0.1:19183/run` | `bin/pve-nag-guard` | 消费 M19 统一凭据库以受控 SSH 连接 Proxmox VE/PBS，默认只读 `check_only`，支持强制入站鉴权与可信出站绑定、TOFU/显式指纹防 MITM、`flock`+版本元数据绑定去弹窗/还原、写后回滚与结构化审计 |
 
 ---
 
@@ -39,7 +40,8 @@ brideck-plugins/
 └── plugins/
     ├── cert-expiry-watch/       # HTTPS/TLS 证书链与到期监控
     ├── dns-resolver-watch/      # DNS 解析健康与延迟巡检
-    └── http-endpoint-probe/     # HTTP/HTTPS 服务探活与状态监控
+    ├── http-endpoint-probe/     # HTTP/HTTPS 服务探活与状态监控
+    └── pve-nag-guard/           # PVE / PBS 去订阅弹窗与自动维护（M19 凭据库）
 ```
 
 ---
@@ -49,10 +51,10 @@ brideck-plugins/
 所有验证与打包均在本地执行（不依赖远端 CI）：
 
 ```bash
-# 1. 静态检查（全部 3 款插件 go vet）
+# 1. 静态检查（全部 4 款插件 go vet）
 make vet
 
-# 2. 全量单元测试与竞态检测（全部 3 款插件 go test -race）
+# 2. 全量单元测试与竞态检测（全部 4 款插件 go test -race）
 make test
 
 # 3. 校验全部插件 plugin.json 与 plugin.command.json 契约合法性与一致性
