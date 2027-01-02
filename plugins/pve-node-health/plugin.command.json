@@ -1,0 +1,107 @@
+{
+  "id": "pve-node-health",
+  "name": "PVE 节点与存储/备份健康巡检",
+  "version": "1.0.0",
+  "api_version": 1,
+  "description": "通过 BriDeck M19 凭据库消费只读 PVE API Token，巡检 Proxmox VE 节点在线与 CPU/内存负载、存储池状态与使用率阈值及近期 vzdump 备份成败与时效，支持 KV 告警去重与监控上报",
+  "runtime": "command",
+  "entrypoint": "bin/pve-node-health",
+  "capabilities": [
+    "schedule",
+    "action"
+  ],
+  "requested_scopes": [
+    "credentials:read",
+    "kv:read",
+    "kv:write",
+    "notify:send",
+    "monitors:report"
+  ],
+  "default_enabled": false,
+  "requires_confirm": false,
+  "config_schema": [
+    {
+      "key": "credential_id",
+      "label": "PVE API Token 凭据（M19 凭据库）",
+      "type": "string",
+      "format": "credential_ref",
+      "required": true,
+      "placeholder": "cred_0123456789abcdef",
+      "help": "选择 BriDeck M19 凭据库中已授权本插件的 pve_token 只读凭据（username 为 tokenID，secret 为令牌密钥）"
+    },
+    {
+      "key": "base_url",
+      "label": "PVE API 地址（可选）",
+      "type": "string",
+      "required": false,
+      "placeholder": "https://10.1.1.10:8006",
+      "help": "仅允许 HTTPS 协议（可简写 host 或 host:port，自动补全 https:// 与 :8006），严禁 userinfo、明文 http 或路径注入；留空时自动回退所选凭据的 target_hint"
+    },
+    {
+      "key": "tls_insecure_skip_verify",
+      "label": "跳过 TLS 证书校验（自签证书场景）",
+      "type": "bool",
+      "default": false,
+      "help": "默认关闭（严格校验证书）；仅在受控内网 PVE 使用自签证书时按需开启"
+    },
+    {
+      "key": "storage_warn_pct",
+      "label": "存储池使用率预警阈值（%）",
+      "type": "number",
+      "default": 85,
+      "min": 1,
+      "max": 99,
+      "help": "存储池已用百分比达到或超过该值时标记为 warn"
+    },
+    {
+      "key": "storage_crit_pct",
+      "label": "存储池使用率严重阈值（%）",
+      "type": "number",
+      "default": 95,
+      "min": 2,
+      "max": 100,
+      "help": "存储池已用百分比达到或超过该值时标记为 error（必须大于预警阈值）"
+    },
+    {
+      "key": "backup_max_age_hours",
+      "label": "vzdump 备份最大允许间隔（小时）",
+      "type": "number",
+      "default": 48,
+      "min": 0,
+      "max": 8760,
+      "help": "最近一次成功 vzdump 备份超过该小时数时产生预警；设为 0 表示关闭备份陈旧检查（仍检测最近备份失败）"
+    },
+    {
+      "key": "timeout_seconds",
+      "label": "单请求 HTTPS 超时（秒）",
+      "type": "number",
+      "default": 8,
+      "min": 2,
+      "max": 15,
+      "help": "单个 PVE 只读 GET 请求超时上限"
+    },
+    {
+      "key": "cooldown_minutes",
+      "label": "同状态告警冷却时间（分钟）",
+      "type": "number",
+      "default": 60,
+      "min": 0,
+      "max": 10080,
+      "help": "相同告警状态在该时间内不重复发送通知，0 表示每次均发送"
+    },
+    {
+      "key": "notify_on_change",
+      "label": "状态变更或异常时发送通知",
+      "type": "bool",
+      "default": true,
+      "help": "仅在健康状态发生变更、达到严重异常/超出冷却窗口或恢复正常时经 BriDeck 门铃通道发送通知"
+    },
+    {
+      "key": "plugin_token",
+      "label": "插件回调/鉴权令牌",
+      "type": "secret",
+      "required": false,
+      "help": "Core 令牌交接字段：http 模式注入 X-BriDeck-Plugin-Token，command 模式注入 BRIDECK_PLUGIN_TOKEN"
+    }
+  ]
+}

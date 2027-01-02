@@ -1,7 +1,7 @@
 .PHONY: vet test verify-json package build clean
 
 DIST_DIR ?= dist
-PLUGINS := cert-expiry-watch dns-resolver-watch http-endpoint-probe pve-nag-guard
+PLUGINS := cert-expiry-watch dns-resolver-watch http-endpoint-probe pve-nag-guard pve-node-health host-disk-smart
 ARCHES ?= linux/amd64,linux/arm64
 CATALOG_BASE_URL ?= https://github.com/ydddj/brideck-plugins/releases/download/v1.0.0
 
@@ -23,7 +23,7 @@ import json, re
 id_re = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$$")
 valid_types = {"string", "secret", "bool", "number", "select"}
 valid_formats = {"credential_ref", "pure_http_url_list"}
-plugins = ["cert-expiry-watch", "dns-resolver-watch", "http-endpoint-probe", "pve-nag-guard"]
+plugins = ["cert-expiry-watch", "dns-resolver-watch", "http-endpoint-probe", "pve-nag-guard", "pve-node-health", "host-disk-smart"]
 
 for pid in plugins:
     http_path = f"plugins/{pid}/plugin.json"
