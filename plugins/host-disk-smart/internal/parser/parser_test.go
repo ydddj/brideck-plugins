@@ -161,4 +161,55 @@ func TestParseSmartDeviceJSON(t *testing.T) {
 			t.Fatalf("expected malformed JSON error")
 		}
 	})
+
+	t.Run("R1-004 no usable metrics with zero or non-zero exit_status never reports healthy", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			raw        string
+			wantHealth string
+			wantCode   string
+		}{
+			{
+				name:       "empty JSON object with exit_status 0",
+				raw:        `{"model_name":"QEMU HARDDISK","smartctl":{"exit_status":0}}`,
+				wantHealth: StatusUnavailable,
+				wantCode:   "smart_no_metrics",
+			},
+			{
+				name:       "no metrics with exit_status 2 and no messages",
+				raw:        `{"smartctl":{"exit_status":2}}`,
+				wantHealth: StatusUnavailable,
+				wantCode:   "smart_no_metrics",
+			},
+			{
+				name:       "no metrics with exit_status 4 and message",
+				raw:        `{"smartctl":{"exit_status":4,"messages":[{"string":"Read SMART Data failed: scsi error","severity":"error"}]}}`,
+				wantHealth: StatusUnavailable,
+				wantCode:   "smart_no_metrics",
+			},
+			{
+				name:       "no metrics with exit_status 8 (SMART FAILING bit) escalates to error",
+				raw:        `{"model_name":"ST2000DM008","smartctl":{"exit_status":8}}`,
+				wantHealth: StatusError,
+				wantCode:   "smart_health_failed",
+			},
+			{
+				name:       "valid ATA attributes with exit_status 16 (prefail threshold bit) reports warn",
+				raw:        `{"model_name":"ST2000DM008","smartctl":{"exit_status":16},"ata_smart_attributes":{"table":[{"id":5,"name":"Reallocated_Sector_Ct","raw":{"value":0}}]}}`,
+				wantHealth: StatusWarn,
+				wantCode:   "smart_prefail_threshold",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d, err := ParseSmartDeviceJSON("/dev/sda", []byte(tc.raw), 55, 65)
+				if err != nil {
+					t.Fatalf("unexpected err: %v", err)
+				}
+				if d.Health != tc.wantHealth || d.ErrorCode != tc.wantCode {
+					t.Fatalf("got health=%q code=%q, want health=%q code=%q (full=%+v)", d.Health, d.ErrorCode, tc.wantHealth, tc.wantCode, d)
+				}
+			})
+		}
+	})
 }

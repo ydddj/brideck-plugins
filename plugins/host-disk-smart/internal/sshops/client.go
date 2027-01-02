@@ -39,12 +39,16 @@ const (
 
 // HostKeyError represents a fail-closed SSH host key verification failure.
 type HostKeyError struct {
-	Code     string // hostkey_mismatch | hostkey_untrusted
+	Code     string // hostkey_mismatch | hostkey_untrusted | hostkey_kv_read_failed | hostkey_kv_invalid
 	Expected string
 	Actual   string
+	Message  string
 }
 
 func (e *HostKeyError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
 	if e.Code == "hostkey_mismatch" {
 		return fmt.Sprintf("SSH host key mismatch (expected %s, got %s): possible MITM or host reinstall", e.Expected, e.Actual)
 	}
@@ -57,6 +61,8 @@ type HostKeyPolicy struct {
 	TOFUEnabled         bool
 	PinnedFingerprint   string
 	HasPinned           bool
+	PinLoadErrorCode    string // fail-closed before SSH auth if KV lookup failed or stored value is invalid
+	PinLoadError        string
 	DryRun              bool
 	OnTOFUTrust         func(fingerprint string) error
 }
@@ -185,6 +191,35 @@ func (o *Operator) InspectTarget(ctx context.Context, opts InspectOptions) HostR
 	}
 	defer cancel()
 
+	// Fail-closed BEFORE opening SSH connection / authentication if KV host key lookup failed
+	// or returned an invalid stored fingerprint (explicit expected_host_keys branch remains independent).
+	if opts.HostKeyPolicy.ExpectedFingerprint == "" {
+		if opts.HostKeyPolicy.PinLoadErrorCode != "" || opts.HostKeyPolicy.PinLoadError != "" {
+			code := opts.HostKeyPolicy.PinLoadErrorCode
+			if code == "" {
+				code = "hostkey_kv_read_failed"
+			}
+			msg := opts.HostKeyPolicy.PinLoadError
+			if msg == "" {
+				msg = "SSH host key pin verification aborted before authentication"
+			}
+			res.HostKeyStatus = code
+			res.ErrorCode = code
+			res.Error = msg
+			return finish(res)
+		}
+		if opts.HostKeyPolicy.HasPinned {
+			normPinned, normErr := config.NormalizeSHA256Fingerprint(opts.HostKeyPolicy.PinnedFingerprint)
+			if normErr != nil {
+				res.HostKeyStatus = "hostkey_kv_invalid"
+				res.ErrorCode = "hostkey_kv_invalid"
+				res.Error = "stored SSH host key fingerprint is invalid (refusing TOFU re-registration): " + normErr.Error()
+				return finish(res)
+			}
+			opts.HostKeyPolicy.PinnedFingerprint = normPinned
+		}
+	}
+
 	var (
 		dialIP netip.Addr
 		err    error
@@ -234,7 +269,34 @@ func (o *Operator) InspectTarget(ctx context.Context, opts InspectOptions) HostR
 			return hkErrState
 		}
 
-		if opts.HostKeyPolicy.HasPinned && opts.HostKeyPolicy.PinnedFingerprint != "" {
+		if opts.HostKeyPolicy.PinLoadErrorCode != "" || opts.HostKeyPolicy.PinLoadError != "" {
+			code := opts.HostKeyPolicy.PinLoadErrorCode
+			if code == "" {
+				code = "hostkey_kv_read_failed"
+			}
+			msg := opts.HostKeyPolicy.PinLoadError
+			if msg == "" {
+				msg = "SSH host key pin unavailable; refusing TOFU registration"
+			}
+			hkStatus = code
+			hkErrState = &HostKeyError{
+				Code:    code,
+				Actual:  actualFP,
+				Message: msg,
+			}
+			return hkErrState
+		}
+
+		if opts.HostKeyPolicy.HasPinned {
+			if opts.HostKeyPolicy.PinnedFingerprint == "" {
+				hkStatus = "hostkey_kv_invalid"
+				hkErrState = &HostKeyError{
+					Code:    "hostkey_kv_invalid",
+					Actual:  actualFP,
+					Message: "stored SSH host key fingerprint is empty or invalid (refusing TOFU re-registration)",
+				}
+				return hkErrState
+			}
 			if subtle.ConstantTimeCompare([]byte(actualFP), []byte(opts.HostKeyPolicy.PinnedFingerprint)) == 1 {
 				hkStatus = "tofu_match"
 				return nil

@@ -58,11 +58,20 @@ type Runner struct {
 }
 
 type alertEntry struct {
-	Status         string `json:"status"`
-	ErrorCode      string `json:"error_code,omitempty"`
-	Signature      string `json:"signature,omitempty"`
-	LastCheckedAt  int64  `json:"last_checked_at"`
-	LastNotifiedAt int64  `json:"last_notified_at"`
+	Status            string `json:"status"`
+	ErrorCode         string `json:"error_code,omitempty"`
+	Signature         string `json:"signature,omitempty"`
+	LastCheckedAt     int64  `json:"last_checked_at"`
+	NotifiedStatus    string `json:"notified_status,omitempty"`
+	NotifiedSignature string `json:"notified_signature,omitempty"`
+	LastNotifiedAt    int64  `json:"last_notified_at"`
+}
+
+type hostKeyPinRecord struct {
+	fingerprint string
+	hasPinned   bool
+	errCode     string
+	errMsg      string
 }
 
 type alertState struct {
@@ -184,7 +193,11 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 	}
 
 	// Pre-load TOFU pinned host keys for targets not explicitly pinned in expected_host_keys.
-	pinnedByAddr := make(map[string]string, len(targets))
+	// Strictly distinguish:
+	//   - explicit 404 (!found && err == nil): eligible for first-time TOFU registration;
+	//   - KV read failure (err != nil): fail-closed for this target before SSH auth (never overwrite KV);
+	//   - KV found with empty/malformed fingerprint: fail-closed for this target before SSH auth (never overwrite KV).
+	pinByAddr := make(map[string]hostKeyPinRecord, len(targets))
 	var callbackWarnings []string
 	var warnMu sync.Mutex
 	addWarning := func(w string) {
@@ -198,11 +211,30 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 			continue
 		}
 		kvKey := config.HostKeyKVKey(t.Host, t.Port)
-		if val, found, err := client.GetKV(ctx, kvKey); err != nil {
-			addWarning(fmt.Sprintf("读取 %s TOFU 指纹失败: %v", t.Address, err))
-		} else if found && strings.TrimSpace(val) != "" {
-			if norm, normErr := config.NormalizeSHA256Fingerprint(val); normErr == nil {
-				pinnedByAddr[t.Address] = norm
+		val, found, err := client.GetKV(ctx, kvKey)
+		if err != nil {
+			msg := fmt.Sprintf("读取 %s 已固定 SSH 指纹失败（已拒绝认证且不触发 TOFU 覆盖）: %v", t.Address, err)
+			addWarning(msg)
+			pinByAddr[t.Address] = hostKeyPinRecord{
+				errCode: "hostkey_kv_read_failed",
+				errMsg:  msg,
+			}
+			continue
+		}
+		if found {
+			norm, normErr := config.NormalizeSHA256Fingerprint(val)
+			if normErr != nil {
+				msg := fmt.Sprintf("目标 %s 在 KV 中已存 SSH 指纹为空或格式非法（已拒绝认证且不触发 TOFU 覆盖）: %v", t.Address, normErr)
+				addWarning(msg)
+				pinByAddr[t.Address] = hostKeyPinRecord{
+					errCode: "hostkey_kv_invalid",
+					errMsg:  msg,
+				}
+				continue
+			}
+			pinByAddr[t.Address] = hostKeyPinRecord{
+				fingerprint: norm,
+				hasPinned:   true,
 			}
 		}
 	}
@@ -235,14 +267,17 @@ func (r *Runner) Execute(ctx context.Context, req RunRequest) RunResult {
 				return
 			}
 
-			expectedFP, _ := cfg.LookupExpectedHostKey(t.Host, t.Port)
-			pinnedFP, hasPinned := pinnedByAddr[t.Address]
+			expectedFP, explicitPin := cfg.LookupExpectedHostKey(t.Host, t.Port)
+			pinRec := pinByAddr[t.Address]
 
+			tofuAllowed := cfg.TOFUTrustOnFirstUse && !explicitPin && !pinRec.hasPinned && pinRec.errCode == ""
 			policy := sshops.HostKeyPolicy{
 				ExpectedFingerprint: expectedFP,
-				TOFUEnabled:         cfg.TOFUTrustOnFirstUse,
-				PinnedFingerprint:   pinnedFP,
-				HasPinned:           hasPinned,
+				TOFUEnabled:         tofuAllowed,
+				PinnedFingerprint:   pinRec.fingerprint,
+				HasPinned:           pinRec.hasPinned,
+				PinLoadErrorCode:    pinRec.errCode,
+				PinLoadError:        pinRec.errMsg,
 				DryRun:              req.DryRun,
 				OnTOFUTrust: func(fp string) error {
 					if req.DryRun {
@@ -356,14 +391,13 @@ func (r *Runner) runCallbacks(
 
 	for _, res := range results {
 		key := targetStateKey(res.Target)
-		prev, hadPrev := state.Targets[key]
+		prev := state.Targets[key]
 		sig := buildHostSignature(res)
+		effNotifiedStatus, effNotifiedSig := effectiveNotifiedState(prev)
 
-		isRecovery := false
 		if cfg.NotifyOnChange {
 			if res.Status == sshops.StatusOK {
-				if hadPrev && prev.Status != sshops.StatusOK && prev.Status != "" {
-					isRecovery = true
+				if effNotifiedStatus != "" && effNotifiedStatus != sshops.StatusOK {
 					pending = append(pending, pendingNotification{
 						targetKey:  key,
 						isRecovery: true,
@@ -381,7 +415,7 @@ func (r *Runner) runCallbacks(
 					})
 				}
 			} else {
-				stateChanged := !hadPrev || prev.Status != res.Status || prev.Signature != sig
+				stateChanged := effNotifiedStatus != res.Status || effNotifiedSig != sig
 				cooldownElapsed := prev.LastNotifiedAt == 0 || cooldown == 0 || now.Unix()-prev.LastNotifiedAt >= int64(cooldown.Seconds())
 				if stateChanged || cooldownElapsed {
 					label := "异常"
@@ -410,18 +444,25 @@ func (r *Runner) runCallbacks(
 			}
 		}
 
-		// Phase 1 entry: persist core status without advancing LastNotifiedAt.
-		entry := alertEntry{
-			Status:         res.Status,
-			ErrorCode:      res.ErrorCode,
-			Signature:      sig,
-			LastCheckedAt:  now.Unix(),
-			LastNotifiedAt: prev.LastNotifiedAt,
+		// Phase 1 entry: persist observed health state while keeping confirmed notified state intact
+		// until Phase 3 actually delivers the notification.
+		notifiedStatus := effNotifiedStatus
+		notifiedSig := effNotifiedSig
+		lastNotifiedAt := prev.LastNotifiedAt
+		if res.Status == sshops.StatusOK && (effNotifiedStatus == "" || effNotifiedStatus == sshops.StatusOK) {
+			notifiedStatus = sshops.StatusOK
+			notifiedSig = sig
+			lastNotifiedAt = 0
 		}
-		if res.Status == sshops.StatusOK && !isRecovery {
-			entry.LastNotifiedAt = 0
+		state.Targets[key] = alertEntry{
+			Status:            res.Status,
+			ErrorCode:         res.ErrorCode,
+			Signature:         sig,
+			LastCheckedAt:     now.Unix(),
+			NotifiedStatus:    notifiedStatus,
+			NotifiedSignature: notifiedSig,
+			LastNotifiedAt:    lastNotifiedAt,
 		}
-		state.Targets[key] = entry
 	}
 
 	// Phase 1: Persist core health state BEFORE monitor/notify.
@@ -457,9 +498,13 @@ func (r *Runner) runCallbacks(
 		entry := state.Targets[item.targetKey]
 		if item.isRecovery {
 			recoveriesSent++
+			entry.NotifiedStatus = sshops.StatusOK
+			entry.NotifiedSignature = entry.Signature
 			entry.LastNotifiedAt = 0
 		} else {
 			notificationsSent++
+			entry.NotifiedStatus = entry.Status
+			entry.NotifiedSignature = entry.Signature
 			entry.LastNotifiedAt = now.Unix()
 		}
 		state.Targets[item.targetKey] = entry
@@ -474,6 +519,22 @@ func (r *Runner) runCallbacks(
 	}
 
 	return notificationsSent, recoveriesSent, monitorReported, warnings
+}
+
+func effectiveNotifiedState(prev alertEntry) (string, string) {
+	if prev.NotifiedStatus != "" {
+		return prev.NotifiedStatus, prev.NotifiedSignature
+	}
+	if prev.Status == "" {
+		return "", ""
+	}
+	if prev.Status == sshops.StatusOK {
+		return sshops.StatusOK, prev.Signature
+	}
+	if prev.LastNotifiedAt > 0 {
+		return prev.Status, prev.Signature
+	}
+	return "", ""
 }
 
 // resolveBridge strictly binds outbound Core callbacks to deployment-injected DefaultAPI + DefaultAuth.

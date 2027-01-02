@@ -23,6 +23,7 @@ type fakeBridge struct {
 	cred         bridge.CredentialSecret
 	credErr      error
 	kv           map[string]string
+	sendNotifyFn func(ctx context.Context, msg bridge.NotifyMessage) error
 	events       []string
 	notifies     []bridge.NotifyMessage
 	monitors     []bridge.MonitorReport
@@ -69,6 +70,7 @@ func (f *fakeBridge) SendNotify(ctx context.Context, msg bridge.NotifyMessage) e
 	f.mu.Lock()
 	delay := f.notifyDelay
 	err := f.notifyErr
+	fn := f.sendNotifyFn
 	f.mu.Unlock()
 
 	if delay > 0 {
@@ -80,6 +82,17 @@ func (f *fakeBridge) SendNotify(ctx context.Context, msg bridge.NotifyMessage) e
 			return ctx.Err()
 		case <-time.After(delay):
 		}
+	}
+	if fn != nil {
+		fnErr := fn(ctx, msg)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.events = append(f.events, "notify:"+msg.EventType)
+		if fnErr != nil {
+			return fnErr
+		}
+		f.notifies = append(f.notifies, msg)
+		return nil
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -357,6 +370,259 @@ func TestRunnerRejectsInvalidCredentialKindAndUntrustedCallback(t *testing.T) {
 		})
 		if res.Status != "ok" || res.Detail["monitor_reported"] != true || fb.putKVCounter != 1 {
 			t.Fatalf("expected monitor reported and Phase 1 KV written (Phase 4 skipped), got detail=%+v putKV=%d", res.Detail, fb.putKVCounter)
+		}
+	})
+}
+
+func TestRunnerR1_002_PendingNotificationRetryOnFailureRateLimitAndBudget(t *testing.T) {
+	const tokenID = "monitor@pam!readonly"
+	const tokenSecret = "pve-r2-secret-value-8888"
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	newDynamicPVE := func(initialDisk int64) (*httptest.Server, *sync.Mutex, *int64) {
+		var mu sync.Mutex
+		diskUsed := initialDisk
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "PVEAPIToken="+tokenID+"="+tokenSecret {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			mu.Lock()
+			du := diskUsed
+			mu.Unlock()
+			switch r.URL.RequestURI() {
+			case "/api2/json/nodes":
+				_, _ = w.Write([]byte(`{"data":[{"node":"pve-01","status":"online","cpu":0.15,"mem":2048,"maxmem":8192,"uptime":12345}]}`))
+			case "/api2/json/cluster/resources?type=storage":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{
+						{"node": "pve-01", "storage": "local-lvm", "status": "available", "disk": du, "maxdisk": 1000},
+					},
+				})
+			case "/api2/json/cluster/tasks":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{
+						{"node": "pve-01", "type": "vzdump", "status": "OK", "starttime": now.Add(-2 * time.Hour).Unix(), "endtime": now.Add(-1 * time.Hour).Unix()},
+					},
+				})
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &mu, &diskUsed
+	}
+
+	t.Run("escalation failure within cooldown retries next run then deduplicates", func(t *testing.T) {
+		srv, mu, diskUsed := newDynamicPVE(900) // warn
+		pool := x509.NewCertPool()
+		pool.AddCert(srv.Certificate())
+
+		fb := newFakeBridge(bridge.CredentialSecret{
+			ID: "cred_0123456789abcdef", Kind: "pve_token", Username: tokenID, Secret: tokenSecret,
+		})
+		curTime := now
+		r := &Runner{
+			Inspector:   &pve.Inspector{RootCAs: pool},
+			Bridge:      fb,
+			Now:         func() time.Time { return curTime },
+			DefaultAPI:  "http://127.0.0.1:18080/api/plugin",
+			DefaultAuth: "tok-1234",
+		}
+		req := RunRequest{
+			Config: map[string]any{
+				"credential_id":    "cred_0123456789abcdef",
+				"base_url":         srv.URL,
+				"storage_warn_pct": 85,
+				"storage_crit_pct": 95,
+				"cooldown_minutes": 60,
+				"notify_on_change": true,
+			},
+		}
+
+		// Run 1: Warn delivered
+		if res := r.Execute(context.Background(), req); res.Detail["notifications_sent"] != 1 {
+			t.Fatalf("run1 expected warn alert sent, got %+v", res.Detail)
+		}
+
+		// Run 2 (10m later, inside cooldown): Escalate to crit (97%), notify fails with HTTP 500
+		mu.Lock()
+		*diskUsed = 970
+		mu.Unlock()
+		fb.mu.Lock()
+		fb.notifyErr = errors.New("callback POST failed with HTTP 500")
+		fb.mu.Unlock()
+		curTime = now.Add(10 * time.Minute)
+		res2 := r.Execute(context.Background(), req)
+		if res2.Detail["overall_health"] != "error" || res2.Detail["monitor_reported"] != true || res2.Detail["notifications_sent"] != 0 {
+			t.Fatalf("run2 expected crit observed+monitor with 0 sent, got %+v", res2.Detail)
+		}
+
+		// Run 3 (15m later, STILL inside cooldown): Notify succeeds -> retries crit alert!
+		fb.mu.Lock()
+		fb.notifyErr = nil
+		fb.mu.Unlock()
+		curTime = now.Add(15 * time.Minute)
+		res3 := r.Execute(context.Background(), req)
+		if res3.Detail["notifications_sent"] != 1 {
+			t.Fatalf("run3 expected crit escalation retry to succeed, got %+v", res3.Detail)
+		}
+
+		// Run 4 (20m later, inside cooldown): Confirmed -> deduplicated!
+		curTime = now.Add(20 * time.Minute)
+		res4 := r.Execute(context.Background(), req)
+		if res4.Detail["notifications_sent"] != 0 {
+			t.Fatalf("run4 expected dedup after crit delivery, got %+v", res4.Detail)
+		}
+	})
+
+	t.Run("recovery failure retries while staying healthy then deduplicates", func(t *testing.T) {
+		srv, mu, diskUsed := newDynamicPVE(970) // crit
+		pool := x509.NewCertPool()
+		pool.AddCert(srv.Certificate())
+
+		fb := newFakeBridge(bridge.CredentialSecret{
+			ID: "cred_0123456789abcdef", Kind: "pve_token", Username: tokenID, Secret: tokenSecret,
+		})
+		curTime := now
+		r := &Runner{
+			Inspector:   &pve.Inspector{RootCAs: pool},
+			Bridge:      fb,
+			Now:         func() time.Time { return curTime },
+			DefaultAPI:  "http://127.0.0.1:18080/api/plugin",
+			DefaultAuth: "tok-1234",
+		}
+		req := RunRequest{
+			Config: map[string]any{
+				"credential_id":    "cred_0123456789abcdef",
+				"base_url":         srv.URL,
+				"cooldown_minutes": 60,
+				"notify_on_change": true,
+			},
+		}
+
+		// Run 1: Crit alert delivered
+		if res := r.Execute(context.Background(), req); res.Detail["notifications_sent"] != 1 {
+			t.Fatalf("run1 expected crit alert sent, got %+v", res.Detail)
+		}
+
+		// Run 2: Recovers to 40%, recovery notify fails (429)
+		mu.Lock()
+		*diskUsed = 400
+		mu.Unlock()
+		fb.mu.Lock()
+		fb.notifyErr = errors.New("callback POST failed with HTTP 429")
+		fb.mu.Unlock()
+		curTime = now.Add(5 * time.Minute)
+		res2 := r.Execute(context.Background(), req)
+		if res2.Detail["overall_health"] != "ok" || res2.Detail["recoveries_sent"] != 0 || res2.Detail["monitor_reported"] != true {
+			t.Fatalf("run2 expected ok+monitor with failed recovery, got %+v", res2.Detail)
+		}
+
+		// Run 3: Still healthy -> retries recovery!
+		fb.mu.Lock()
+		fb.notifyErr = nil
+		fb.mu.Unlock()
+		curTime = now.Add(10 * time.Minute)
+		res3 := r.Execute(context.Background(), req)
+		if res3.Detail["recoveries_sent"] != 1 {
+			t.Fatalf("run3 expected recovery retry to succeed, got %+v", res3.Detail)
+		}
+
+		// Run 4: Still healthy -> no duplicate recovery
+		curTime = now.Add(15 * time.Minute)
+		res4 := r.Execute(context.Background(), req)
+		if res4.Detail["recoveries_sent"] != 0 || res4.Detail["notifications_sent"] != 0 {
+			t.Fatalf("run4 expected 0 notifications after recovery delivered, got %+v", res4.Detail)
+		}
+	})
+
+	t.Run("multi-endpoint rate limit 429 and budget exhaustion deduplicate delivered endpoints and retry failed endpoints", func(t *testing.T) {
+		srv1, _, _ := newDynamicPVE(960)
+		srv2, _, _ := newDynamicPVE(960)
+		srv3, _, _ := newDynamicPVE(960)
+		pool := x509.NewCertPool()
+		pool.AddCert(srv1.Certificate())
+		pool.AddCert(srv2.Certificate())
+		pool.AddCert(srv3.Certificate())
+
+		fb := newFakeBridge(bridge.CredentialSecret{
+			ID: "cred_0123456789abcdef", Kind: "pve_token", Username: tokenID, Secret: tokenSecret,
+		})
+
+		curTime := now
+		r := &Runner{
+			Inspector:   &pve.Inspector{RootCAs: pool},
+			Bridge:      fb,
+			Now:         func() time.Time { return curTime },
+			DefaultAPI:  "http://127.0.0.1:18080/api/plugin",
+			DefaultAuth: "tok-1234",
+		}
+		makeReq := func(baseURL string) RunRequest {
+			return RunRequest{
+				Config: map[string]any{
+					"credential_id":    "cred_0123456789abcdef",
+					"base_url":         baseURL,
+					"cooldown_minutes": 60,
+					"notify_on_change": true,
+				},
+			}
+		}
+
+		// Round 1:
+		// - Endpoint 1 succeeds
+		// - Endpoint 2 hits 429 rate limit
+		// - Endpoint 3 exhausts notify budget (slow notify exceeds tight ctx)
+		var rateLimited bool
+		fb.sendNotifyFn = func(ctx context.Context, msg bridge.NotifyMessage) error {
+			if rateLimited && msg.Metadata["base_url"] == srv2.URL {
+				return errors.New("callback POST failed with HTTP 429")
+			}
+			return nil
+		}
+
+		rateLimited = true
+		if res := r.Execute(context.Background(), makeReq(srv1.URL)); res.Detail["notifications_sent"] != 1 {
+			t.Fatalf("ep1 run1 expected 1 sent, got %+v", res.Detail)
+		}
+		if res := r.Execute(context.Background(), makeReq(srv2.URL)); res.Detail["notifications_sent"] != 0 || res.Detail["monitor_reported"] != true {
+			t.Fatalf("ep2 run1 expected 429 failure + monitor reported, got %+v", res.Detail)
+		}
+
+		// Endpoint 3: simulate notify budget exhaustion via tight deadline + slow notify
+		fb.mu.Lock()
+		fb.notifyDelay = 2 * time.Second
+		fb.mu.Unlock()
+		ep3Ctx, ep3Cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		res3Run1 := r.Execute(ep3Ctx, makeReq(srv3.URL))
+		ep3Cancel()
+		fb.mu.Lock()
+		fb.notifyDelay = 0
+		fb.mu.Unlock()
+		if res3Run1.Detail["notifications_sent"] != 0 || res3Run1.Detail["monitor_reported"] != true {
+			t.Fatalf("ep3 run1 expected budget exhaustion + monitor reported, got %+v", res3Run1.Detail)
+		}
+
+		// Round 2 (5m later, within cooldown): rate limit lifted & budget healthy
+		// - Endpoint 1 MUST deduplicate (0 sent)
+		// - Endpoint 2 MUST retry and succeed (1 sent)
+		// - Endpoint 3 MUST retry and succeed (1 sent)
+		rateLimited = false
+		curTime = now.Add(5 * time.Minute)
+		if res := r.Execute(context.Background(), makeReq(srv1.URL)); res.Detail["notifications_sent"] != 0 {
+			t.Fatalf("ep1 run2 expected dedup, got %+v", res.Detail)
+		}
+		if res := r.Execute(context.Background(), makeReq(srv2.URL)); res.Detail["notifications_sent"] != 1 {
+			t.Fatalf("ep2 run2 expected retry success, got %+v", res.Detail)
+		}
+		if res := r.Execute(context.Background(), makeReq(srv3.URL)); res.Detail["notifications_sent"] != 1 {
+			t.Fatalf("ep3 run2 expected retry success, got %+v", res.Detail)
+		}
+
+		// Round 3 (10m later, within cooldown): All 3 deduplicate!
+		curTime = now.Add(10 * time.Minute)
+		for idx, u := range []string{srv1.URL, srv2.URL, srv3.URL} {
+			if res := r.Execute(context.Background(), makeReq(u)); res.Detail["notifications_sent"] != 0 {
+				t.Fatalf("ep%d run3 expected dedup, got %+v", idx+1, res.Detail)
+			}
 		}
 	})
 }

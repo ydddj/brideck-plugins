@@ -312,3 +312,63 @@ func TestInspectorBlocksRedirectMalformedOversizeTimeoutAndSSRF(t *testing.T) {
 		}
 	})
 }
+
+func TestBackupMaxAgePrecisionBoundary(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name           string
+		age            time.Duration
+		maxAgeHours    int
+		wantHealth     string
+		wantErrorCode  string
+		wantDisplayHrs float64
+	}{
+		{
+			name:           "exact 48h0m threshold stays healthy",
+			age:            48 * time.Hour,
+			maxAgeHours:    48,
+			wantHealth:     StatusOK,
+			wantErrorCode:  "",
+			wantDisplayHrs: 48.0,
+		},
+		{
+			name:           "48h1m exceeds 48h threshold despite 48.0h display rounding",
+			age:            48*time.Hour + 1*time.Minute,
+			maxAgeHours:    48,
+			wantHealth:     StatusWarn,
+			wantErrorCode:  "backup_stale",
+			wantDisplayHrs: 48.0,
+		},
+		{
+			name:           "48h2m exceeds 48h threshold despite 48.0h display rounding",
+			age:            48*time.Hour + 2*time.Minute,
+			maxAgeHours:    48,
+			wantHealth:     StatusWarn,
+			wantErrorCode:  "backup_stale",
+			wantDisplayHrs: 48.0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			endUnix := now.Add(-tc.age).Unix()
+			raw, err := json.Marshal(map[string]any{
+				"data": []map[string]any{
+					{"node": "pve-01", "type": "vzdump", "status": "OK", "starttime": endUnix - 600, "endtime": endUnix},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			summary, err := parseBackupTasksResponse(raw, tc.maxAgeHours, now)
+			if err != nil {
+				t.Fatalf("parseBackupTasksResponse: %v", err)
+			}
+			if summary.Health != tc.wantHealth || summary.ErrorCode != tc.wantErrorCode || summary.LastOKAgeHours != tc.wantDisplayHrs {
+				t.Fatalf("got health=%q code=%q display=%.1f, want health=%q code=%q display=%.1f (full=%+v)",
+					summary.Health, summary.ErrorCode, summary.LastOKAgeHours, tc.wantHealth, tc.wantErrorCode, tc.wantDisplayHrs, summary)
+			}
+		})
+	}
+}

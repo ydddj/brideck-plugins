@@ -520,14 +520,15 @@ func parseBackupTasksResponse(raw []byte, maxAgeHours int, now time.Time) (Backu
 		}
 	}
 
+	var latestOKAge time.Duration
 	if latestOK != nil {
 		summary.LastOKNode = latestOK.node
 		summary.LastOKEndTime = latestOK.endTime
-		ageHrs := now.Sub(time.Unix(latestOK.endTime, 0)).Hours()
-		if ageHrs < 0 {
-			ageHrs = 0
+		latestOKAge = now.Sub(time.Unix(latestOK.endTime, 0))
+		if latestOKAge < 0 {
+			latestOKAge = 0
 		}
-		summary.LastOKAgeHours = round1(ageHrs)
+		summary.LastOKAgeHours = round1(latestOKAge.Hours())
 	}
 
 	if len(completed) > 0 && completed[0].status != statusOKToken {
@@ -544,7 +545,7 @@ func parseBackupTasksResponse(raw []byte, maxAgeHours int, now time.Time) (Backu
 			summary.Detail = fmt.Sprintf("no completed successful vzdump backup found (max_age=%dh)", maxAgeHours)
 			return summary, nil
 		}
-		if summary.LastOKAgeHours > float64(maxAgeHours) {
+		if latestOKAge > time.Duration(maxAgeHours)*time.Hour {
 			summary.Health = StatusWarn
 			summary.ErrorCode = "backup_stale"
 			summary.Detail = fmt.Sprintf("latest successful vzdump backup is %.1fh old (threshold %dh)", summary.LastOKAgeHours, maxAgeHours)

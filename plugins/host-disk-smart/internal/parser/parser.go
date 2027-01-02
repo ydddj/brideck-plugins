@@ -14,9 +14,10 @@ import (
 const (
 	MaxSmartDevices = 32
 
-	StatusOK    = "ok"
-	StatusWarn  = "warn"
-	StatusError = "error"
+	StatusOK          = "ok"
+	StatusWarn        = "warn"
+	StatusError       = "error"
+	StatusUnavailable = "smart_unavailable"
 )
 
 // ValidSmartDeviceRe strictly whitelists block device paths allowed in `smartctl -H -A -j <dev>`.
@@ -272,7 +273,7 @@ func ParseSmartDeviceJSON(dev string, raw []byte, tempWarnC, tempCritC int) (Sma
 		}
 	}
 	if permDenied && doc.SmartStatus == nil && doc.ATASmartAttributes == nil && doc.NVMeLog == nil {
-		out.Health = "smart_unavailable"
+		out.Health = StatusUnavailable
 		out.ErrorCode = "smart_permission_denied"
 		out.Detail = "smartctl lacks permission to inspect device"
 		out.PermissionDeny = true
@@ -281,8 +282,16 @@ func ParseSmartDeviceJSON(dev string, raw []byte, tempWarnC, tempCritC int) (Sma
 
 	counters := map[string]int64{}
 
+	// Track whether smartctl actually returned any usable SMART health / metric indicator.
+	hasSmartStatus := doc.SmartStatus != nil && doc.SmartStatus.Passed != nil
+	hasATAAttrs := doc.ATASmartAttributes != nil && len(doc.ATASmartAttributes.Table) > 0
+	hasNVMeMetrics := doc.NVMeLog != nil && (doc.NVMeLog.CriticalWarning != nil ||
+		doc.NVMeLog.Temperature != nil ||
+		doc.NVMeLog.PercentageUsed != nil ||
+		doc.NVMeLog.MediaErrors != nil)
+
 	// 1) Overall SMART health assessment
-	if doc.SmartStatus != nil && doc.SmartStatus.Passed != nil {
+	if hasSmartStatus {
 		passed := *doc.SmartStatus.Passed
 		out.SmartPassed = &passed
 		if !passed {
@@ -376,17 +385,49 @@ func ParseSmartDeviceJSON(dev string, raw []byte, tempWarnC, tempCritC int) (Sma
 		}
 	}
 
+	// Evaluate smartctl bitmask exit_status for explicit disk-failing / prefail bits (smartctl(8)):
+	// bit 3 (8) = DISK FAILING; bit 4 (16) = prefail attribute <= threshold.
+	exitStatus := doc.Smartctl.ExitStatus
+	if (exitStatus & 0x08) != 0 {
+		out.Health = escalate(out.Health, StatusError)
+		out.ErrorCode = pickCode(out.ErrorCode, "smart_health_failed")
+		if out.Detail == "" {
+			if len(msgTexts) > 0 {
+				out.Detail = fmt.Sprintf("smartctl exit_status=%d: %s", exitStatus, msgTexts[0])
+			} else {
+				out.Detail = fmt.Sprintf("smartctl reported SMART failing status (exit_status=%d)", exitStatus)
+			}
+		}
+	} else if (exitStatus & 0x10) != 0 {
+		out.Health = escalate(out.Health, StatusWarn)
+		out.ErrorCode = pickCode(out.ErrorCode, "smart_prefail_threshold")
+	}
+
 	if len(counters) > 0 {
 		out.ErrorCounters = counters
 	}
+
+	hasValidMetrics := hasSmartStatus || tempPtr != nil || hasATAAttrs || hasNVMeMetrics
+	if !hasValidMetrics && out.Health == StatusOK {
+		// Never classify a device with zero usable SMART metrics as healthy ("ok").
+		out.Health = StatusUnavailable
+		if exitStatus != 0 {
+			out.ErrorCode = "smart_no_metrics"
+			if len(msgTexts) > 0 {
+				out.Detail = fmt.Sprintf("smartctl exit_status=%d without usable SMART metrics: %s", exitStatus, msgTexts[0])
+			} else {
+				out.Detail = fmt.Sprintf("smartctl exited with status %d and returned no usable SMART metrics", exitStatus)
+			}
+		} else if len(msgTexts) > 0 {
+			out.ErrorCode = "smart_unsupported"
+			out.Detail = msgTexts[0]
+		} else {
+			out.ErrorCode = "smart_no_metrics"
+			out.Detail = "smartctl returned no usable SMART metrics"
+		}
+	}
 	if out.Detail == "" && out.Health != StatusOK {
 		out.Detail = out.ErrorCode
-	}
-	if doc.SmartStatus == nil && tempPtr == nil && len(counters) == 0 && len(msgTexts) > 0 {
-		// Device did not expose SMART attributes (e.g., virtual disk / unsupported bridge).
-		out.Health = "smart_unavailable"
-		out.ErrorCode = "smart_unsupported"
-		out.Detail = msgTexts[0]
 	}
 	return out, nil
 }

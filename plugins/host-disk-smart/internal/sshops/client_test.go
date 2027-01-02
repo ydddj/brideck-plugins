@@ -400,3 +400,49 @@ func TestInspectTargetSmartctlMissingFailingBitmaskMalformedAndTimeout(t *testin
 		}
 	})
 }
+
+func TestInspectTargetPinLoadErrorAndInvalidPinnedFailClosedBeforeAuth(t *testing.T) {
+	clientSigner, clientPEM := generateED25519KeyPair(t, "")
+	auth, err := BuildAuthMethod(bridge.CredentialSecret{Kind: "ssh_key", Secret: clientPEM})
+	if err != nil {
+		t.Fatalf("BuildAuthMethod: %v", err)
+	}
+	srv := startMockSSHServer(t, clientSigner.PublicKey(), "", func(cmd string) (string, string, uint32) {
+		return sampleHealthyDF, "", 0
+	})
+	target := config.ResolvedTarget{Host: srv.host, Port: srv.port, Address: net.JoinHostPort(srv.host, strconv.Itoa(srv.port))}
+	op := NewOperator()
+
+	tofuCalled := false
+	resReadErr := op.InspectTarget(context.Background(), InspectOptions{
+		Target: target, Username: "root", Auth: auth, Timeout: 3 * time.Second,
+		HostKeyPolicy: HostKeyPolicy{
+			TOFUEnabled:      true,
+			PinLoadErrorCode: "hostkey_kv_read_failed",
+			PinLoadError:     "KV HTTP 500",
+			OnTOFUTrust: func(fp string) error {
+				tofuCalled = true
+				return nil
+			},
+		},
+	})
+	if resReadErr.Status != StatusError || resReadErr.ErrorCode != "hostkey_kv_read_failed" || tofuCalled {
+		t.Fatalf("expected hostkey_kv_read_failed without TOFU call, got res=%+v tofuCalled=%v", resReadErr, tofuCalled)
+	}
+
+	resInvalidPin := op.InspectTarget(context.Background(), InspectOptions{
+		Target: target, Username: "root", Auth: auth, Timeout: 3 * time.Second,
+		HostKeyPolicy: HostKeyPolicy{
+			TOFUEnabled:       true,
+			HasPinned:         true,
+			PinnedFingerprint: "not-a-valid-sha256",
+			OnTOFUTrust: func(fp string) error {
+				tofuCalled = true
+				return nil
+			},
+		},
+	})
+	if resInvalidPin.Status != StatusError || resInvalidPin.ErrorCode != "hostkey_kv_invalid" || tofuCalled {
+		t.Fatalf("expected hostkey_kv_invalid without TOFU call, got res=%+v tofuCalled=%v", resInvalidPin, tofuCalled)
+	}
+}

@@ -55,11 +55,13 @@ type Runner struct {
 }
 
 type alertEntry struct {
-	Status         string `json:"status"`
-	ErrorCode      string `json:"error_code,omitempty"`
-	Signature      string `json:"signature,omitempty"`
-	LastCheckedAt  int64  `json:"last_checked_at"`
-	LastNotifiedAt int64  `json:"last_notified_at"`
+	Status            string `json:"status"`
+	ErrorCode         string `json:"error_code,omitempty"`
+	Signature         string `json:"signature,omitempty"`
+	LastCheckedAt     int64  `json:"last_checked_at"`
+	NotifiedStatus    string `json:"notified_status,omitempty"`
+	NotifiedSignature string `json:"notified_signature,omitempty"`
+	LastNotifiedAt    int64  `json:"last_notified_at"`
 }
 
 type alertState struct {
@@ -289,16 +291,18 @@ func (r *Runner) runCallbacks(
 	}
 
 	key := endpointStateKey(baseURL)
-	prev, hadPrev := state.Endpoints[key]
+	prev := state.Endpoints[key]
 	sig := buildReportSignature(report)
+	effNotifiedStatus, effNotifiedSig := effectiveNotifiedState(prev)
 
-	// Decide whether a notification is warranted (only on state change, severe/new error beyond cooldown, or recovery).
+	// Decide whether a notification is warranted by comparing current observed state
+	// against the last confirmed-delivered notification state.
 	var pendingMsg *bridge.NotifyMessage
 	isRecovery := false
 
 	if cfg.NotifyOnChange {
 		if report.OverallHealth == pve.StatusOK {
-			if hadPrev && prev.Status != pve.StatusOK && prev.Status != "" {
+			if effNotifiedStatus != "" && effNotifiedStatus != pve.StatusOK {
 				msg := bridge.NotifyMessage{
 					Title:     fmt.Sprintf("[已恢复] PVE 集群健康恢复正常：%s", baseURL),
 					Summary:   redact.Sanitize(monReport.Summary, secrets...),
@@ -314,7 +318,7 @@ func (r *Runner) runCallbacks(
 			}
 		} else {
 			cooldown := time.Duration(cfg.CooldownMinutes) * time.Minute
-			stateChanged := !hadPrev || prev.Status != report.OverallHealth || prev.Signature != sig
+			stateChanged := effNotifiedStatus != report.OverallHealth || effNotifiedSig != sig
 			cooldownElapsed := prev.LastNotifiedAt == 0 || cooldown == 0 || now.Unix()-prev.LastNotifiedAt >= int64(cooldown.Seconds())
 			if stateChanged || cooldownElapsed {
 				label := "异常"
@@ -339,16 +343,24 @@ func (r *Runner) runCallbacks(
 		}
 	}
 
-	// Phase 1: Persist core health state BEFORE monitor/notify without advancing LastNotifiedAt.
-	coreEntry := alertEntry{
-		Status:         report.OverallHealth,
-		ErrorCode:      report.ErrorCode,
-		Signature:      sig,
-		LastCheckedAt:  now.Unix(),
-		LastNotifiedAt: prev.LastNotifiedAt,
+	// Phase 1: Persist observed health state BEFORE monitor/notify while preserving
+	// confirmed notified state until Phase 3 actually delivers the notification.
+	notifiedStatus := effNotifiedStatus
+	notifiedSig := effNotifiedSig
+	lastNotifiedAt := prev.LastNotifiedAt
+	if report.OverallHealth == pve.StatusOK && (effNotifiedStatus == "" || effNotifiedStatus == pve.StatusOK) {
+		notifiedStatus = pve.StatusOK
+		notifiedSig = sig
+		lastNotifiedAt = 0
 	}
-	if report.OverallHealth == pve.StatusOK && !isRecovery {
-		coreEntry.LastNotifiedAt = 0
+	coreEntry := alertEntry{
+		Status:            report.OverallHealth,
+		ErrorCode:         report.ErrorCode,
+		Signature:         sig,
+		LastCheckedAt:     now.Unix(),
+		NotifiedStatus:    notifiedStatus,
+		NotifiedSignature: notifiedSig,
+		LastNotifiedAt:    lastNotifiedAt,
 	}
 	state.Endpoints[key] = coreEntry
 	if err := persistAlertState(ctx, client, state); err != nil {
@@ -377,9 +389,13 @@ func (r *Runner) runCallbacks(
 			} else {
 				if isRecovery {
 					recoveriesSent++
+					coreEntry.NotifiedStatus = pve.StatusOK
+					coreEntry.NotifiedSignature = coreEntry.Signature
 					coreEntry.LastNotifiedAt = 0
 				} else {
 					notificationsSent++
+					coreEntry.NotifiedStatus = coreEntry.Status
+					coreEntry.NotifiedSignature = coreEntry.Signature
 					coreEntry.LastNotifiedAt = now.Unix()
 				}
 				state.Endpoints[key] = coreEntry
@@ -397,6 +413,22 @@ func (r *Runner) runCallbacks(
 	}
 
 	return notificationsSent, recoveriesSent, monitorReported, warnings
+}
+
+func effectiveNotifiedState(prev alertEntry) (string, string) {
+	if prev.NotifiedStatus != "" {
+		return prev.NotifiedStatus, prev.NotifiedSignature
+	}
+	if prev.Status == "" {
+		return "", ""
+	}
+	if prev.Status == pve.StatusOK {
+		return pve.StatusOK, prev.Signature
+	}
+	if prev.LastNotifiedAt > 0 {
+		return prev.Status, prev.Signature
+	}
+	return "", ""
 }
 
 // resolveBridge strictly binds outbound Core callbacks to deployment-injected DefaultAPI + DefaultAuth.

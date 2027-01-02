@@ -209,7 +209,7 @@ func (c *HTTPClient) GetKV(ctx context.Context, key string) (string, bool, error
 	if len(body) > MaxResponseBytes {
 		return "", false, errors.New("KV response exceeded 2 MiB limit")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return "", false, fmt.Errorf("KV read failed with HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
